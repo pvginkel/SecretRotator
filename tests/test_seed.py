@@ -342,6 +342,7 @@ def test_a_note_the_catalog_gives_one_key_of_a_leaf_is_that_key_s_alone(entries)
             "ansible-vault-password",
             "argocd-token",
             "grafana-api-key",
+            "mosquitto-password",
             "openai-api-key",
             "ssh-key-homeassistant",
             "ssh-key-pve",

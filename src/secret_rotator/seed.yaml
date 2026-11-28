@@ -400,6 +400,13 @@ eso/prd/kubecoder/prd/catalog:
     kubeconfig: {kind: k8s-sa-token, args: {"clusters":["dev","prd"]}}
     kubeconfig-dev-write: {kind: k8s-sa-token, args: {"clusters":["dev"]}}
     kubeconfig-prd-write: {kind: k8s-sa-token, args: {"clusters":["prd"]}}
+    mosquitto-password:
+      kind: mosquitto-user
+      notes: "The broker user kubecoder (mosquitto-username), one user every prd environment that
+        selects it shares; its bcrypt hash is the kubecoder line of HomelabAppsDeploy
+        mosquitto/config/prd/values.yaml, which the broker reads only on a restart of
+        mosquitto-prd/deployment/mosquitto."
+    mosquitto-username: {kind: none}
     openai-api-key:
       args: {"type":"openai-api-key"}
       notes: "The environments whose manifest asks for it (NewsFilter, ElectronicsInventory,

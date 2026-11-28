@@ -202,6 +202,8 @@
     "kubeconfig",
     "kubeconfig-dev-write",
     "kubeconfig-prd-write",
+    "mosquitto-password",
+    "mosquitto-username",
     "openai-api-key",
     "pilot-projects-token",
     "plex-token",
