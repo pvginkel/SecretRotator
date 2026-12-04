@@ -683,6 +683,8 @@ def test_the_catalog_corrections(entries):
             f.get("activate") for f in bag.values() if f["kind"] not in ("none", "external")
         }
         assert activated == {f"k8s-rollout:kubecoder-{stage}/deployment/kubecoder-controller"}
+        # Both stages' environments take Pilot's projects bearer, so a rotation writes both copies.
+        assert bag["pilot-projects-token"]["kind"] == "copy:eso/prd/pilot/projects-token#token"
 
 
 def test_the_rotators_own_leaves_are_annotated(entries):

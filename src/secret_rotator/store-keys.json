@@ -162,6 +162,7 @@
     "kubeconfig-dev-write",
     "kubeconfig-prd-write",
     "openai-api-key",
+    "pilot-projects-token",
     "tf-backend-age-public-key",
     "tf-backend-age-secret-key"
   ],

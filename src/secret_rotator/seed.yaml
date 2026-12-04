@@ -324,6 +324,7 @@ eso/prd/kubecoder/dev/catalog:
     kubeconfig-dev-write: {kind: "copy:eso/prd/kubecoder/prd/catalog#kubeconfig-dev-write"}
     kubeconfig-prd-write: {kind: "copy:eso/prd/kubecoder/prd/catalog#kubeconfig-prd-write"}
     openai-api-key: {kind: "copy:eso/prd/kubecoder/prd/catalog#openai-api-key"}
+    pilot-projects-token: {kind: "copy:eso/prd/pilot/projects-token#token"}
     tf-backend-age-public-key: {kind: "copy:iac/tf-backend#age_public_key"}
     tf-backend-age-secret-key: {kind: "copy:iac/tf-backend#age_secret_key"}
 
