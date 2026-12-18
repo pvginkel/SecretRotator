@@ -282,6 +282,10 @@
   "eso/prd/pilot/dev/vapid": [
     "private_key"
   ],
+  "eso/prd/pilot/prd/status-matrix-mqtt": [
+    "password",
+    "username"
+  ],
   "eso/prd/pilot/prd/vapid": [
     "private_key"
   ],

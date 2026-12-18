@@ -606,6 +606,16 @@ eso/prd/pilot/dev/vapid:
     put -mount=kv eso/prd/pilot/dev/vapid private_key=-, then force-sync its ExternalSecret and
     restart deployment/pilot in pilot-dev."
 
+eso/prd/pilot/prd/status-matrix-mqtt:
+  kind: mosquitto-user
+  interval: 365d
+  activate: auto
+  keys:
+    username: {kind: none}
+  notes: "The status-matrix glue's broker user pilot-status-matrix (username); its bcrypt hash is
+    the pilot-status-matrix line of HomelabAppsDeploy mosquitto/config/prd/values.yaml, which the
+    broker reads only on a restart of mosquitto-prd/deployment/mosquitto."
+
 eso/prd/pilot/prd/vapid:
   kind: external
   interval: 365d
