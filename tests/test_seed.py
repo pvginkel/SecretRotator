@@ -450,6 +450,7 @@ def test_the_never_keys_that_stay_until_their_cards_land(entries):
     assert never == {
         ("jenkins/intercom-android-keystore", "password", "manual"),
         ("jenkins/mydownloads-android-keystore", "password", "manual"),
+        ("jenkins/recipe-import-android-keystore", "password", "manual"),
         ("jenkins/scantopdf-android-keystore", "password", "manual"),
         ("eso/prd/prometheus/prd/healthchecks", "ping_url", "manual"),
         ("jenkins/iot-mqtt", "password", "manual"),

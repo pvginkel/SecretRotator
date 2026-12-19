@@ -414,6 +414,9 @@
   "jenkins/openai-ci-cd": [
     "api_key"
   ],
+  "jenkins/recipe-import-android-keystore": [
+    "password"
+  ],
   "jenkins/recipe-import-pipeline-oidc": [
     "client_id",
     "client_secret"
