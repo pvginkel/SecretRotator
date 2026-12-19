@@ -414,6 +414,10 @@
   "jenkins/openai-ci-cd": [
     "api_key"
   ],
+  "jenkins/recipe-import-pipeline-oidc": [
+    "client_id",
+    "client_secret"
+  ],
   "jenkins/scantopdf-android-keystore": [
     "password"
   ],

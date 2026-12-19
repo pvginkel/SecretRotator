@@ -892,6 +892,12 @@ jenkins/openai-ci-cd:
   notes: "DesignAssistant's UAT deploy job (Jenkinsfile.deploy-uat), which regenerates the canon
     derivatives."
 
+jenkins/recipe-import-pipeline-oidc:
+  kind: keycloak-client
+  args: {"realm":"homelab"}
+  interval: 14d
+  activate: none
+
 jenkins/scantopdf-android-keystore:
   kind: manual
   interval: never
