@@ -78,6 +78,13 @@ TERRAFORM = {
         "keycloak-client",
         ("fieldnotes",),
     ),
+    "filexfer-prd/keycloak_client": (
+        "client_secret",
+        "HomelabAppsDeploy",
+        "filexfer",
+        "keycloak-client",
+        ("filebrowser",),
+    ),
     "grafana-prd/keycloak_client": (
         "client_secret",
         "PlatformAddOnsDeploy",
@@ -165,8 +172,8 @@ TERRAFORM = {
 UPSTREAM = {"grafana-prd"}
 # The Deployments of the markers' namespaces as a snapshot of prd held them on 2026-10-10,
 # pgadmin-prd's, dnsmasq-prd's, electronics-inventory-prd's, fieldnotes-prd's, zigbee2mqtt-prd's
-# and iot-prd's on 2026-11-21, pilot-dev's on 2026-11-22 and grafana-prd's on 2026-11-23, with the
-# Secrets each reads; the
+# and iot-prd's on 2026-11-21, pilot-dev's on 2026-11-22, grafana-prd's on 2026-11-23 and
+# filexfer-prd's on 2026-12-21, with the Secrets each reads; the
 # CronJobs s3-mirror, youtrack-backup and postgres-backup read the other three markers' Secrets.
 PRD = {
     ("dnsmasq-prd", "dhcp"): (),
@@ -194,6 +201,8 @@ PRD = {
         "fieldnotes-youtrack-webhook-token",
         "keycloak-client",
     ),
+    ("filexfer-prd", "filebrowser"): ("keycloak-client",),
+    ("filexfer-prd", "samba"): ("filexfer-passwords",),
     ("grafana-prd", "grafana"): ("grafana-admin", "keycloak-client"),
     ("guacamole-prd", "guacamole"): ("guacamole-db",),
     ("iot-prd", "iotsupport"): (

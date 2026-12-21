@@ -1214,6 +1214,13 @@ rotator/terraform/fieldnotes-prd/keycloak_client:
   interval: 14d
   activate: none
 
+rotator/terraform/filexfer-prd/keycloak_client:
+  marker: client_secret
+  kind: terraform
+  args: {"repo":"pvginkel/HomelabAppsDeploy","path":"filexfer","app":"filexfer-prd","keeper":"keycloak_client","secret":"filexfer-prd/keycloak-client"}
+  interval: 14d
+  activate: none
+
 rotator/terraform/grafana-prd/keycloak_client:
   marker: client_secret
   kind: terraform

@@ -3,7 +3,7 @@
 media pod, whose Samba server takes the password at start, before mydownloads, which re-stages its
 share; it has no operator step, so it runs nightly. The personal account pvginkel: the plan takes
 the password the operator types (050 F1), writes it, syncs every ExternalSecret that reads the leaf,
-restarts the four Samba servers and no KubeCoder environment pod, and ends with the Windows
+restarts the five Samba servers and no KubeCoder environment pod, and ends with the Windows
 confirm; mvdbovenkamp keeps its password. Under the entries annotated before the account arg, no
 plan generates the personal password. The runs, a failed restart and the Aborts."""
 
@@ -32,8 +32,10 @@ APP = "eso/prd/media/prd/mydownloads-user"
 USERS = "shared/samba/users"
 MEDIA = "media-prd/deployment/media"
 MYDOWNLOADS = "media-prd/deployment/mydownloads"
-# The Samba servers that serve the personal account (prd, read 2026-10-09), as the plan orders them.
+# The Samba servers that serve the personal account (prd, read 2026-10-09; FileXfer's joined
+# 2026-12-21), as the plan orders them.
 SERVERS = (
+    "filexfer-prd/deployment/samba",
     MEDIA,
     "newsfilter-prd/deployment/samba",
     "scantopdf-prd/deployment/samba",
@@ -41,6 +43,7 @@ SERVERS = (
 )
 # Every ExternalSecret that reads shared/samba/users, as the plan orders them.
 READERS = (
+    "filexfer-prd/filexfer-passwords",
     "kubecoder-dev/kubecoder-samba-credential",
     "kubecoder-prd/kubecoder-samba-credential",
     "media-prd/media-passwords",
@@ -83,7 +86,8 @@ def application(name):
 
 
 def readers():
-    """(resource, object) of the two leaves' readers on prd, read 2026-10-09. samba-creds feeds the
+    """(resource, object) of the two leaves' readers on prd, read 2026-10-09, and FileXfer's
+    Samba server, which joined on 2026-12-21. samba-creds feeds the
     media pod's Samba server and, as the PV samba-pv's node-stage secret, mydownloads' share, which
     no pod template names; mydownloads-users is another leaf. Each Samba server reads its
     <app>-passwords, and every KubeCoder environment, a bare pod, kubecoder-samba-credential."""
