@@ -1291,6 +1291,13 @@ rotator/terraform/pilot-dev/keycloak_client:
   interval: 14d
   activate: none
 
+rotator/terraform/pilot-dev/keycloak_client_projects:
+  marker: client_secret
+  kind: terraform
+  args: {"repo":"pvginkel/PilotDeploy","path":"","app":"pilot-dev","keeper":"keycloak_client_projects","secret":"pilot-dev/keycloak-client-projects"}
+  interval: 14d
+  activate: none
+
 rotator/terraform/pilot-dev/keycloak_client_service:
   marker: client_secret
   kind: terraform

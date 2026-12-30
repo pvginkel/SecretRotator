@@ -129,7 +129,14 @@ TERRAFORM = {
         "PilotDeploy",
         "",
         "keycloak-client",
-        ("pilot",),
+        ("pilot", "pilot-core"),
+    ),
+    "pilot-dev/keycloak_client_projects": (
+        "client_secret",
+        "PilotDeploy",
+        "",
+        "keycloak-client-projects",
+        ("pilot", "pilot-core"),
     ),
     "pilot-dev/keycloak_client_service": (
         "client_secret",
@@ -172,8 +179,8 @@ TERRAFORM = {
 UPSTREAM = {"grafana-prd"}
 # The Deployments of the markers' namespaces as a snapshot of prd held them on 2026-10-10,
 # pgadmin-prd's, dnsmasq-prd's, electronics-inventory-prd's, fieldnotes-prd's, zigbee2mqtt-prd's
-# and iot-prd's on 2026-11-21, pilot-dev's on 2026-11-22, grafana-prd's on 2026-11-23 and
-# filexfer-prd's on 2026-12-21, with the Secrets each reads; the
+# and iot-prd's on 2026-11-21, grafana-prd's on 2026-11-23, filexfer-prd's on 2026-12-21 and
+# pilot-dev's on 2026-12-30, with the Secrets each reads; the
 # CronJobs s3-mirror, youtrack-backup and postgres-backup read the other three markers' Secrets.
 PRD = {
     ("dnsmasq-prd", "dhcp"): (),
@@ -221,10 +228,12 @@ PRD = {
     ("pgadmin-prd", "pgadmin"): ("keycloak-client", "postgres-pgadmin-admin"),
     ("pilot-dev", "pilot"): (
         "keycloak-client",
+        "keycloak-client-projects",
         "keycloak-client-service",
         "pilot-collector-token",
         "pilot-db",
         "pilot-drain-auth",
+        "pilot-extensions-key",
         "pilot-kubecoder",
         "pilot-projects-token",
         "pilot-secret-key",
@@ -232,6 +241,13 @@ PRD = {
         "pilot-vapid",
     ),
     ("pilot-dev", "pilot-collector"): ("pilot-collector-token",),
+    ("pilot-dev", "pilot-core"): (
+        "keycloak-client",
+        "keycloak-client-projects",
+        "pilot-core-db",
+        "pilot-core-drain-auth",
+        "pilot-core-secret-key",
+    ),
     ("postgres-pas-prd", "postgres-pooler-rw"): (),
     ("storage-prd", "backup-server"): (),
     ("storage-prd", "storage"): (),
