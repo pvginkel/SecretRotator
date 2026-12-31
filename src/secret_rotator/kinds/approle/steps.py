@@ -1,15 +1,22 @@
 """The approle kind's own steps (design §4.2: custom steps are the plugin's): approle.mint,
 approle.login, approle.k8s_secret and approle.destroy_old_accessor, through OpenBao's AppRole API
-with the rotator's token (its policy, design §8). No detail or error they report carries a
-secret_id; an accessor names a secret_id without being one."""
+with the rotator's token (its policy, design §8); and, for a Secret on the dev cluster, the
+k8s.rollout and the eso.sync there that prove what reads it logs in with the new secret_id. dev is
+reached with the dev write token the KubeCoder catalog holds (devcluster), and a step on it is on
+srvk8sdev (Step.vms). No detail or error they report carries a secret_id; an accessor names a
+secret_id without being one."""
 
 import base64
 import datetime
 from collections.abc import Callable
 
-from secret_rotator.cluster import Cluster
-from secret_rotator.model import Context, Step, StepFailed, expiry_name
+from secret_rotator.cluster import Cluster, Ref, SecretRef, Workload
+from secret_rotator.devcluster import Dev
+from secret_rotator.k8ssteps import FORCE_SYNC, EsoSync, K8sRollout
+from secret_rotator.kube import Kube, KubeError
+from secret_rotator.model import Context, Step, StepFailed, expiry_name, not_landed, wait
 from secret_rotator.openbao import OpenBao, OpenBaoError
+from secret_rotator.vmsteps import BOOT_BOUND, BOOT_POLL
 
 # The plan's staging names beside its new secret_id's.
 OLD = "approle:old-accessor"  # the accessor the consumer held before; "" when it held none
@@ -90,22 +97,44 @@ def expiry_date(described: dict) -> datetime.date:
     return datetime.datetime.fromisoformat(text).astimezone(datetime.UTC).date()
 
 
-class Mint(Step):
+class DevStep(Step):
+    """A step on the dev cluster, or, without dev, on none that may be off."""
+
+    def __init__(self, id: str, title: str, dev: Dev | None):
+        super().__init__(id, title)
+        self.dev = dev
+        self.vms = (dev.vm,) if dev else ()
+
+    def unanswered(self, bao: OpenBao) -> str | None:
+        return self.dev.unanswered(bao) if self.dev else None
+
+
+class Mint(DevStep):
     """Mints a new secret_id with a ttl and stages the expiry it reports, which kv.stamp writes as
     the key's expires_at. First it stages the accessor the consumer holds: that of the secret_id
     `held` reads, where the delivery can read it, else the role's only one. A role with more than
-    one whose consumer cannot be read fails here, before anything is minted.
+    one whose consumer cannot be read fails here, before anything is minted. dev: the consumer is on
+    the dev cluster.
 
-    Its undo destroys the new secret_id. A mint whose answer is lost leaves a secret_id no one
-    holds, which expires with its ttl."""
+    Its undo destroys the new secret_id, for which it needs OpenBao alone. A mint whose answer is
+    lost leaves a secret_id no one holds, which expires with its ttl."""
 
     type = "approle.mint"
     mutates = True
 
     def __init__(
-        self, role: str, key: str, secret: str, days: int, consumer: str, held: Held | None
+        self,
+        role: str,
+        key: str,
+        secret: str,
+        days: int,
+        consumer: str,
+        held: Held | None,
+        dev: Dev | None = None,
     ):
-        super().__init__("approle.mint", f"mint a new {role} secret_id that expires in {days} days")
+        super().__init__(
+            "approle.mint", f"mint a new {role} secret_id that expires in {days} days", dev
+        )
         self.role = role
         self.key = key  # the data key whose expiry it stages
         self.secret = secret  # the staging name of the new secret_id
@@ -146,6 +175,9 @@ class Mint(Step):
         if ctx.staged(expiry_name(self.key)) != expires:
             ctx.stage(expiry_name(self.key), expires)
         return f"expires {expires}"
+
+    def undo_skips(self, ctx: Context) -> bool:
+        return True
 
     def undo(self, ctx: Context) -> str:
         ids = SecretIds(ctx.bao, self.role)
@@ -188,60 +220,139 @@ class Login(Step):
         return f"logged in as {self.role}"
 
 
-class K8sSecret(Step):
+class K8sSecret(DevStep):
     """The k8s_secret delivery: writes the new secret_id into the secret_id key of an existing
-    Secret with the rotator's cluster identity and verifies it by read-back. The value the key held
-    is staged before it writes; its undo writes that back."""
+    Secret, on prd with the rotator's cluster identity or on dev, and verifies it by read-back. The
+    value the key held is staged before it writes; its undo writes that back, and needs no dev while
+    none is staged, since nothing was written."""
 
     type = "approle.k8s_secret"
     mutates = True
 
-    def __init__(self, cluster: Cluster, namespace: str, name: str, secret: str):
+    def __init__(self, reach: Cluster | Dev, ref: SecretRef, secret: str):
+        dev = reach if isinstance(reach, Dev) else None
+        self.where = f"Secret {ref}" + (f" on {dev.name}" if dev else "")
         super().__init__(
-            f"approle.k8s_secret:{namespace}/{name}",
-            f"write the new secret_id into Secret {namespace}/{name}",
+            f"approle.k8s_secret:{f'{dev.name}:' if dev else ''}{ref}",
+            f"write the new secret_id into {self.where}",
+            dev,
         )
-        self.cluster = cluster
-        self.ref = f"{namespace}/{name}"
-        self.path = f"/api/v1/namespaces/{namespace}/secrets/{name}"
+        self.reach = reach
+        self.path = ref.path
         self.secret = secret
+        self.memo = f"{self.id}:from"  # the staging name of what the key held, "" for nothing
 
-    def _encoded(self) -> str | None:
-        obj = self.cluster.kube.get(self.path)
+    def _kube(self, ctx: Context) -> Kube:
+        return self.dev.kube(ctx.bao) if self.dev else self.reach.kube
+
+    def _encoded(self, kube: Kube) -> str | None:
+        obj = kube.get(self.path)
         if obj is None:
-            raise StepFailed(f"Secret {self.ref} does not exist")
+            raise StepFailed(f"{self.where} does not exist")
         return (obj.get("data") or {}).get(SECRET_KEY)
 
     def held(self, ctx: Context) -> str:
         """The secret_id the Secret holds now: the mint's consumer."""
-        encoded = self._encoded()
+        encoded = self._encoded(self._kube(ctx))
         return "" if encoded is None else base64.b64decode(encoded).decode()
 
-    def _write(self, encoded: str | None) -> None:
-        self.cluster.kube.merge_patch(self.path, {"data": {SECRET_KEY: encoded}})
-        if self._encoded() != encoded:
-            raise StepFailed(f"the read-back of Secret {self.ref} does not hold what was written")
+    def _write(self, kube: Kube, encoded: str | None) -> None:
+        kube.merge_patch(self.path, {"data": {SECRET_KEY: encoded}})
+        if self._encoded(kube) != encoded:
+            raise StepFailed(f"the read-back of {self.where} does not hold what was written")
 
     def run(self, ctx: Context) -> str:
         secret_id = ctx.staged(self.secret)
         if secret_id is None:
             raise StepFailed("no new secret_id is staged")
         want = base64.b64encode(secret_id.encode()).decode()
-        current = self._encoded()
-        memo = f"{self.id}:from"
-        if ctx.staged(memo) is None:
-            ctx.stage(memo, current or "")
+        kube = self._kube(ctx)
+        current = self._encoded(kube)
+        if ctx.staged(self.memo) is None:
+            ctx.stage(self.memo, current or "")
         if current != want:
-            self._write(want)
+            self._write(kube, want)
         return f"{SECRET_KEY} written"
 
+    def undo_skips(self, ctx: Context) -> bool:
+        return ctx.staged(self.memo) is None
+
     def undo(self, ctx: Context) -> str:
-        memo = ctx.staged(f"{self.id}:from")
+        memo = ctx.staged(self.memo)
         if memo is None:
             return "nothing was written"
-        if self._encoded() != (memo or None):
-            self._write(memo or None)
+        kube = self._kube(ctx)
+        if self._encoded(kube) != (memo or None):
+            self._write(kube, memo or None)
         return f"the previous {SECRET_KEY} back"
+
+
+class DevRollout(DevStep):
+    """The k8s.rollout on dev of what reads the Secret, which must exist: it proves the new
+    secret_id, and the old one ends after it. Just after a boot of dev its pods take longer than
+    k8s.rollout's own bound allows."""
+
+    type = K8sRollout.type
+    mutates = True
+    activator = True
+    estimate = K8sRollout.estimate
+
+    def __init__(self, dev: Dev, workload: Workload):
+        super().__init__(
+            f"k8s.rollout:{dev.name}:{workload}", f"roll out {workload} on {dev.name}", dev
+        )
+        self.workload = workload
+
+    def run(self, ctx: Context) -> str:
+        cluster = Cluster(self.dev.kube(ctx.bao))
+        return K8sRollout(cluster, self.workload, bound=BOOT_BOUND, required=True).run(ctx)
+
+
+class DevSync(DevStep):
+    """The eso.sync on dev of an ExternalSecret, which must exist: it proves that external-secrets
+    logs in with the new secret_id, and the old one ends after it. external-secrets' webhook must
+    answer for a write of an ExternalSecret, and just after a boot of dev it does not yet: the sync
+    waits until dev takes one, as a dry run. A failure before that reports that it did not land."""
+
+    type = EsoSync.type
+    mutates = True
+    activator = True
+    estimate = EsoSync.estimate
+
+    def __init__(self, dev: Dev, es: Ref):
+        super().__init__(
+            f"eso.sync:{dev.name}:{es}", f"sync ExternalSecret {es} on {dev.name}", dev
+        )
+        self.es = es
+
+    def _refused(self, kube: Kube) -> str | None:
+        """Why dev does not take a write of the ExternalSecret yet: the apiserver answers a webhook
+        that does not answer it with a 500. None when it takes one, or holds no such object."""
+        write = {"metadata": {"annotations": {FORCE_SYNC: "dry run"}}}
+        try:
+            kube.merge_patch(f"{self.es.path}?dryRun=All", write)
+        except KubeError as e:
+            if e.status == 404:
+                return None
+            if e.status is None or e.status < 500:
+                raise
+            return str(e)
+        return None
+
+    def run(self, ctx: Context) -> str:
+        try:
+            kube = self.dev.kube(ctx.bao)
+            wait(
+                kube,
+                ctx,
+                BOOT_BOUND,
+                BOOT_POLL,
+                lambda: self._refused(kube),
+                f"{self.dev.name} took no write of ExternalSecret {self.es}",
+            )
+        except Exception as e:
+            raise not_landed(e) from e
+        return EsoSync(Cluster(kube), self.es, required=True).run(ctx)
 
 
 class DestroyOldAccessor(Step):

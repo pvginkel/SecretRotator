@@ -1,7 +1,8 @@
 """eso.sync and k8s.rollout (design §4.2): activators with one target each; eso.sync verifies the
 ExternalSecret Ready with a new syncedResourceVersion within 2 min, k8s.rollout every pod Ready and
 the owning Argo Application Healthy within 5 min, or the bound a kind raises it to for a target; a
-target that does not exist counts as done, with a line saying so (design §4.5)."""
+target that does not exist counts as done, with a line saying so (design §4.5), and fails the step
+where the kind requires it, which then did not land."""
 
 import datetime
 
@@ -74,6 +75,17 @@ class TestEsoSync:
         assert detail == "does not exist: nothing to sync, counted as done"
         assert fake.patches() == []
 
+    def test_a_required_external_secret_that_is_gone_fails_it_not_landed(self):
+        fake, cluster = cluster_of()
+        with pytest.raises(StepFailed) as e:
+            EsoSync(cluster, Ref("app-prd", "gone"), required=True).run(Ctx())
+        assert (e.value.error, e.value.landed) == (
+            "ExternalSecret app-prd/gone does not exist",
+            False,
+        )
+        assert fake.patches() == []
+        assert EsoSync(cluster, ES, required=True).run(Ctx()) == "synced, Ready"
+
 
 class TestK8sRollout:
     def test_it_is_an_activator_with_one_target(self):
@@ -137,6 +149,14 @@ class TestK8sRollout:
         detail = K8sRollout(cluster, Workload("app-prd", "deployment", "gone")).run(ctx)
         assert detail == "does not exist: nothing to roll out, counted as done"
         assert ctx.progressed == [] and fake.now == 0
+
+    def test_a_required_workload_that_is_gone_fails_it_not_landed(self):
+        _, cluster = cluster_of()
+        gone = Workload("app-prd", "deployment", "gone")
+        with pytest.raises(StepFailed) as e:
+            K8sRollout(cluster, gone, required=True).run(Ctx())
+        assert (e.value.error, e.value.landed) == (f"{gone} does not exist", False)
+        assert K8sRollout(cluster, APP, required=True).run(Ctx()).startswith("Ready")
 
     def test_any_other_refusal_fails_it(self):
         fake = FakeCluster()

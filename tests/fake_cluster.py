@@ -7,7 +7,8 @@ has passed their lag. Argo CD syncs the revision an operation names, else the he
 the Application tracks, running the Application's PreSync hook where a test gives it one, and
 auto-syncs a push to that branch; a multi-source Application's operations name one revision per
 source, its chart's pinned version and the deploy repo's commit. A merge patch that names a
-resourceVersion is refused with a 409 once the object's is another.
+resourceVersion is refused with a 409 once the object's is another, and one sent as a dry run
+changes nothing.
 
 The compliant cluster references every eso/prd/ leaf of fixtures.COMPLIANT but
 eso/prd/yt/prd/webhook, whose copy in jenkins/youtrack is its consumer, and holds the KubeCoder
@@ -419,7 +420,7 @@ class FakeCluster:
             (resource, o["metadata"]["namespace"], o["metadata"]["name"]): copy.deepcopy(o)
             for resource, o in (compliant_objects() if objects is None else objects)
         }
-        self.requests = []  # (method, path, body)
+        self.requests = []  # (method, path with its query, body)
         self.now = 0.0
         self.eso_lag = eso_lag
         self.rollout_lag = rollout_lag
@@ -471,7 +472,8 @@ class FakeCluster:
         proxied = path.startswith(PUSHGATEWAY)
         decode = bytes.decode if proxied else json.loads
         body = None if req.data is None else decode(req.data)
-        self.requests.append((method, path, body))
+        asked = f"{path}?{url.query}" if url.query else path
+        self.requests.append((method, asked, body))
         bearer = (req.get_header("Authorization") or "").removeprefix("Bearer ")
         self.bearers.append(bearer)
         if (method, path) in self.broken:
@@ -527,6 +529,9 @@ class FakeCluster:
         if version is not None and version != obj["metadata"].get("resourceVersion"):
             message = "the object has been modified"
             return self.answer(409, {"kind": "Status", "message": message})
+        if url.query:
+            assert url.query == "dryRun=All", url.query
+            return self.answer(200, merge(copy.deepcopy(obj), body))
         before = copy.deepcopy(obj)
         merge(obj, body)
         self.touch(obj)

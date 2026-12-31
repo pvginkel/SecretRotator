@@ -1,6 +1,7 @@
 """The generic Kubernetes steps of design §4.2, eso.sync and k8s.rollout: activators with one target
 each, whose undo is to run again after a rollback's undos (design §4.5). A target that does not
-exist when the step starts counts as done, forward and in a rollback, with a line saying so."""
+exist when the step starts counts as done, forward and in a rollback, with a line saying so; one a
+kind requires fails the step instead, which then did not land."""
 
 from secret_rotator.cluster import Cluster, Ref, Workload, condition, owning_app
 from secret_rotator.kube import KubeError
@@ -22,17 +23,18 @@ def _mark(ctx: Context) -> str:
 
 class EsoSync(Step):
     """Forces ESO to sync one ExternalSecret now and waits for it to be Ready with a new
-    syncedResourceVersion."""
+    syncedResourceVersion. required: the ExternalSecret must exist."""
 
     type = "eso.sync"
     mutates = True
     activator = True
     estimate = 10
 
-    def __init__(self, cluster: Cluster, es: Ref):
+    def __init__(self, cluster: Cluster, es: Ref, *, required: bool = False):
         super().__init__(f"eso.sync:{es}", f"sync ExternalSecret {es}")
         self.cluster = cluster
         self.es = es
+        self.required = required
 
     def _read(self) -> dict:
         es = self.cluster.kube.get(self.es.path)
@@ -43,6 +45,8 @@ class EsoSync(Step):
     def run(self, ctx: Context) -> str:
         es = self.cluster.kube.get(self.es.path)
         if es is None:
+            if self.required:
+                raise StepFailed(f"ExternalSecret {self.es} does not exist", landed=False)
             return GONE.format("sync")
         before = (es.get("status") or {}).get("syncedResourceVersion")
         annotations = {"metadata": {"annotations": {FORCE_SYNC: _mark(ctx)}}}
@@ -65,18 +69,26 @@ class EsoSync(Step):
 class K8sRollout(Step):
     """A rollout restart of one workload; done when every pod is Ready on the new template and
     the Argo Application that deployed it is Healthy, within its bound: ROLLOUT_BOUND unless a kind
-    raises it for a workload that starts slower."""
+    raises it for a workload that starts slower. required: the workload must exist."""
 
     type = "k8s.rollout"
     mutates = True
     activator = True
     estimate = 60
 
-    def __init__(self, cluster: Cluster, workload: Workload, *, bound: int = ROLLOUT_BOUND):
+    def __init__(
+        self,
+        cluster: Cluster,
+        workload: Workload,
+        *,
+        bound: int = ROLLOUT_BOUND,
+        required: bool = False,
+    ):
         super().__init__(f"k8s.rollout:{workload}", f"roll out {workload}")
         self.cluster = cluster
         self.workload = workload
         self.bound = bound  # seconds
+        self.required = required
 
     def run(self, ctx: Context) -> str:
         restart = {"spec": {"template": {"metadata": {"annotations": {RESTARTED_AT: _mark(ctx)}}}}}
@@ -85,6 +97,8 @@ class K8sRollout(Step):
         except KubeError as e:
             if e.status != 404:
                 raise
+            if self.required:
+                raise StepFailed(f"{self.workload} does not exist", landed=False) from None
             return GONE.format("roll out")
 
         def why_not() -> str | None:

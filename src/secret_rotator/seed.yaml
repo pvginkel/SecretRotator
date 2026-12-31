@@ -1236,11 +1236,9 @@ rotator/approle/eso:
 rotator/approle/eso-dev:
   marker: secret_id
   kind: approle
-  args: {"role":"eso-dev","delivery":"k8s_secret=external-secrets/openbao-eso-approle"}
-  interval: never
+  args: {"role":"eso-dev","delivery":"k8s_secret=dev:external-secrets-prd/openbao-eso-approle"}
+  interval: 14d
   activate: none
-  notes: "its Secret is on the dev cluster (off by default), which the rotator's prd ServiceAccount
-    does not reach"
 
 rotator/approle/iac-agent:
   marker: secret_id

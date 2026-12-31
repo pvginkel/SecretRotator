@@ -565,7 +565,6 @@ def test_the_never_keys_that_stay_until_their_cards_land(entries):
         ("jenkins/iot-mqtt", "password", "manual"),
         ("shared/samba/users", "mvdbovenkamp", "manual"),
         ("shared/jenkins/admin-password", "password", "manual"),
-        ("rotator/approle/eso-dev", "secret_id", "approle"),
         *ON_HOLD,
         *((f"rotator/terraform/{at}", TERRAFORM[at][0], "terraform") for at in HELD),
     }
@@ -873,14 +872,15 @@ def test_every_approle_has_the_one_args_shape(entries):
     assert roles == {
         "rotator": "kv",
         "eso": "k8s_secret=external-secrets-prd/openbao-eso-approle",
-        "eso-dev": "k8s_secret=external-secrets/openbao-eso-approle",
+        "eso-dev": "k8s_secret=dev:external-secrets-prd/openbao-eso-approle",
         "jenkins": "jenkins_credential=724520d1-a0c1-4fa3-8a9e-a027de7f469a",
         "backup": "playbook",
         "iac-agent": "manual=Paste it as OPENBAO_SECRET_ID in srviac /etc/iac/secrets.yaml",
         "openbao-admin": "manual=Re-vault it as openbao_admin_secret_id in Ansible "
         "inventories/prd/group_vars/openbao.yml and commit",
     }
-    assert entries["rotator/approle/eso-dev"]["secret_id"]["interval"] == "never"
+    eso_dev = entries["rotator/approle/eso-dev"]["secret_id"]
+    assert (eso_dev["interval"], eso_dev["activate"], eso_dev.get("notes")) == ("14d", "none", None)
     assert entries["rotator/approle/iac-agent"]["secret_id"]["interval"] == "90d"
     assert entries["rotator/approle/openbao-admin"]["secret_id"]["interval"] == "90d"
     assert (
