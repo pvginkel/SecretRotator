@@ -217,7 +217,6 @@ class Cluster:
 
     def __init__(self, kube: Kube | None):
         self.kube = kube
-        self.snapshot = False
         self._externalsecrets: list[dict] | None = None
         self._workloads: list[tuple[Workload, dict]] | None = None
 
@@ -232,7 +231,6 @@ class Cluster:
         if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
             raise SnapshotError(f"{path}: not the List kubectl get -o json prints")
         cluster = cls(None)
-        cluster.snapshot = True
         cluster._externalsecrets, cluster._workloads = [], []
         for obj in doc["items"]:
             kind = obj.get("kind") if isinstance(obj, dict) else None

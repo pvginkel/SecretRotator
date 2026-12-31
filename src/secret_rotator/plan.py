@@ -248,15 +248,11 @@ class StepFactory:
         leaves = (self.target.leaf,) if leaves is None else tuple(leaves)
         found = [es for leaf in leaves for es in self._external_secrets(leaf)]
         syncs = [EsoSync(cluster, es) for es in dict.fromkeys(found)]
-        targets = list(dict.fromkeys(targets))
-        if cluster.snapshot:
-            held = {workload for workload, _ in cluster.workloads}
-            if absent := [str(w) for w in targets if w not in held]:
-                raise PlanError(
-                    f"{self.target.leaf}: the snapshot holds no rollout target {', '.join(absent)}"
-                )
         bounds = bounds or {}
-        rollouts = [K8sRollout(cluster, w, bound=bounds.get(w, ROLLOUT_BOUND)) for w in targets]
+        rollouts = [
+            K8sRollout(cluster, w, bound=bounds.get(w, ROLLOUT_BOUND))
+            for w in dict.fromkeys(targets)
+        ]
         return [*syncs, *rollouts]
 
     def rollout_readers(self, secret: SecretRef) -> list[Step]:
@@ -594,10 +590,13 @@ class LeafPlan:
 
 
 def _blocked_by(audit: Audit, leaf: str, key: str) -> str:
+    """The findings on the key's entry, its leaf and the entries of its copies, a copy's with the
+    leaf it is on."""
     found = [
-        f"{f.key}: {f.message}"
+        f"{f.key}: {f.message}" if f.leaf == leaf else str(f)
         for f in audit.findings
-        if f.leaf == leaf and f.blocks in (None, key)
+        if (f.leaf == leaf and f.blocks in (None, key))
+        or copy_target(audit.kinds.get(f.leaf, {}).get(f.blocks)) == (leaf, key)
     ]
     return "; ".join(found) or "a leaf it is copied into has a finding"
 

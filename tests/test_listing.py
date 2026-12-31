@@ -284,6 +284,22 @@ class TestWhereEachStands:
         assert r.stand is Stand.IN_FLIGHT
         assert r.plan.steps[r.at].id == f"operator.confirm:{LEAF}:1"
 
+    def test_a_plan_in_flight_is_listed_though_a_workload_its_entry_names_is_gone(self):
+        """As `run <path>` takes it up (design §3.3): the finding blocks the key's next plan, not
+        the one in flight, and the leaf's other keys keep theirs."""
+        path = "shared/two"
+        other = {"kind": "manual", "interval": "365d", "activate": "none"}
+        gone = other | {"activate": "k8s-rollout:app-prd/deployment/gone"}
+        bao = fake_of({path: leaf(path, gone=gone, other=other)})
+
+        def stands():
+            rotations = listing(bao, Cluster(FakeCluster().kube()))
+            return {r.plan.target.keys: r.stand for r in rotations}
+
+        assert stands() == {("other",): Stand.FRESH}
+        put_flight(bao, "manual", path, ["gone"], "kv.write")
+        assert stands() == {("gone",): Stand.IN_FLIGHT, ("other",): Stand.FRESH}
+
     def test_the_orphan_leaf_s_other_plans_stay_blocked_while_one_is_in_flight(self):
         """The exemption is its plan in flight's alone: `run <path>` builds none of the others
         once that one is done."""

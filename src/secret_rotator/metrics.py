@@ -106,8 +106,10 @@ def of_store(store: Mapping[str, Leaf], result: Audit) -> Series:
 
 
 def state(bao: OpenBao, kinds: "Mapping[str, Kind]") -> Series:
-    """The `state` group over the whole store as it reads now. The audit's orphan check is left
-    out: an orphan blocks its leaf and removes no entry, so the series are the same without it."""
+    """The `state` group over the whole store as it reads now, whose audit does not read the
+    cluster. An orphan blocks its leaf and removes no entry, so the series are the same without
+    that check. A finding on a named rollout target removes its key's entry: without that check a
+    blocked key keeps its stamp and its due day, so it still shows as overdue."""
     store = live_store(bao, runs=True)
     return of_store(store, audit(store, plugins=kinds))
 

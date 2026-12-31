@@ -732,6 +732,12 @@ class TestTheLeafsPlans:
         store = store_of(**ACTIVATE_NONE)
         edit(store[COPY].meta, "token", activate=None)
         _, unplanned = of_leaf(LEAF, store, audit(store), KINDS)
+        assert unplanned == {"token": f"blocked: {COPY}: rotation_token: activate: missing"}
+
+    def test_a_key_blocked_by_a_finding_on_a_leaf_it_is_copied_into_says_so(self):
+        store = store_of(**ACTIVATE_NONE)
+        store[COPY].keys = None
+        _, unplanned = of_leaf(LEAF, store, audit(store), KINDS)
         assert unplanned == {"token": "blocked: a leaf it is copied into has a finding"}
 
     def test_due_plans_come_first_and_one_that_cannot_be_built_says_why(self):

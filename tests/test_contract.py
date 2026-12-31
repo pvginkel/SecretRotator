@@ -2,6 +2,7 @@
 keys they may rotate, activators, intervals, dates."""
 
 import datetime
+import json
 
 import pytest
 
@@ -251,6 +252,30 @@ def test_activate_parses_into_specs():
     assert c.parse_activate("jenkins-credential:724520d1-a0c1-4fa3-8a9e-a027de7f469a") == [
         A("jenkins-credential", "724520d1-a0c1-4fa3-8a9e-a027de7f469a")
     ]
+
+
+def test_the_workloads_an_entry_names_each_once():
+    def named(**fields):
+        return c.rollout_targets(json.dumps(fields))
+
+    rollouts = "k8s-rollout:a/deployment/b,a/statefulset/c,manual:say so,k8s-rollout:a/deployment/b"
+    assert named(kind="random", activate=rollouts) == ["a/deployment/b", "a/statefulset/c"]
+    assert named(kind="copy:x/y#z", activate="k8s-rollout:a/daemonset/d") == ["a/daemonset/d"]
+    for activate in ("auto", "none", "eso,k8s-rollout", "manual:a/deployment/b"):
+        assert named(kind="random", activate=activate) == [], activate
+
+
+def test_an_activate_that_is_not_well_formed_or_not_taken_names_no_workload():
+    rollout = "k8s-rollout:a/deployment/b"
+    for text in (
+        "not JSON",
+        json.dumps({"kind": "random"}),
+        json.dumps({"kind": "random", "activate": [rollout]}),
+        json.dumps({"kind": "random", "activate": f"{rollout},restart"}),
+        json.dumps({"kind": "none", "activate": rollout}),
+        json.dumps({"kind": "telegram", "activate": rollout}),
+    ):
+        assert c.rollout_targets(text) == [], text
 
 
 def test_activate_names_every_problem():

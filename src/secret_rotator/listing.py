@@ -7,7 +7,7 @@ import datetime
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from secret_rotator.audit import Audit, Leaf, audit, exempt
+from secret_rotator.audit import Audit, Leaf, audit
 from secret_rotator.cluster import Cluster
 from secret_rotator.executor import PlanMismatch, Stand, stand_of
 from secret_rotator.plan import Kind, Plan, PlanError, Target, in_flight, of_leaf
@@ -68,11 +68,10 @@ def listed(
     """Every plan with an operator step, in §7.5's order: the plans in flight first, then by when
     they fall due, the earliest first, then those without a due date. store: read with its runs
     (live_store); cluster: what the plans are built against, as `run <path>` builds them."""
-    referenced = None if cluster is None else cluster.referenced()
-    unexempted = audit(store, referenced, kinds)
+    result = audit(store, cluster, kinds)
     found = []
     for path in sorted(store):
-        found += _of_leaf(store, path, unexempted, referenced, kinds, cluster)
+        found += _of_leaf(store, path, result, kinds, cluster)
     never = datetime.date.max
     return sorted(
         found,
@@ -90,12 +89,11 @@ def _of_leaf(
     store: Mapping[str, Leaf],
     path: str,
     result: Audit,
-    referenced: set[str] | None,
     kinds: Mapping[str, Kind],
     cluster: Cluster | None,
 ) -> list[Rotation]:
-    """The leaf's plans with an operator step. Only its plan in flight is built under the orphan
-    exemption (design §3.3); result is the audit without it."""
+    """The leaf's plans with an operator step. result is the audit that builds those not in
+    flight; its plan in flight is built from one that takes it up (design §3.3)."""
     leaf = store[path]
     flight = leaf.flight
     plans, _ = of_leaf(path, store, result, kinds, cluster)
@@ -105,8 +103,8 @@ def _of_leaf(
         if p.plan is not None and (flight is None or (p.kind, p.keys) != (flight.kind, flight.keys))
     ]
     if flight is not None:
-        exempted = audit(store, exempt(store, path, referenced), kinds)
-        if taken_up := _in_flight(leaf, exempted, kinds, cluster):
+        taking_up = audit(store, cluster, kinds, taking_up=path)
+        if taken_up := _in_flight(leaf, taking_up, kinds, cluster):
             stood.append(taken_up)
     return [
         Rotation(

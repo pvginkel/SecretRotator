@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from secret_rotator.cluster import Cluster
 from secret_rotator.contract import (
     ContractError,
     Entry,
@@ -22,6 +23,7 @@ from secret_rotator.contract import (
     kind_in,
     load_entry,
     may_rotate,
+    rollout_targets,
 )
 from secret_rotator.openbao import OpenBao
 from secret_rotator.schedule import KeySchedule, schedule
@@ -159,48 +161,76 @@ def orphans(
     }
 
 
+def absent_targets(
+    store: Mapping[str, Leaf], workloads: set[str], spared: set[tuple[str, str]]
+) -> dict[str, list[Finding]]:
+    """The check of named rollout targets (design §3.3): an entry of a key whose activate names a
+    workload the prd cluster does not hold, but for the entries in spared. A rollout of one counts
+    as done (K8sRollout), so nothing else says that the name is stale. A target auto derives comes
+    from the cluster itself."""
+    return {
+        path: [
+            Finding(path, entry_name(key), f"activate: the prd cluster has no {target}", key)
+            for key, text in sorted(entries_of(leaf.meta).items())
+            if (leaf.keys is None or key in leaf.keys) and (path, key) not in spared
+            for target in rollout_targets(text)
+            if target not in workloads
+        ]
+        for path, leaf in store.items()
+    }
+
+
 def copies_in(meta: dict[str, str]) -> set[tuple[str, str]]:
     """Every primary key the leaf's entries copy."""
     kinds = (kind_in(text) for text in entries_of(meta).values())
     return {target for kind in kinds if (target := copy_target(kind))}
 
 
-def exempt(store: Mapping[str, Leaf], leaf: str, referenced: set[str] | None) -> set[str] | None:
-    """The leaves the orphan check takes as referenced for the leaf's plans. A plan in flight is
-    not blocked by the orphan finding of its leaf, or of a leaf holding a copy of its keys (design
-    §3.3): with the leaf's plan in flight, those leaves are added."""
+def written_by(store: Mapping[str, Leaf], leaf: str) -> set[tuple[str, str]]:
+    """The leaf and key of every entry the leaf's plan in flight activates: those of its keys and
+    of their copies; none without a plan in flight."""
     flight = store[leaf].flight
-    if flight is None or referenced is None:
-        return referenced
-    return (
-        referenced
-        | {leaf}
-        | {
-            path
-            for path, other in store.items()
-            if any((leaf, key) in copies_in(other.meta) for key in flight.keys)
-        }
-    )
+    keys = set() if flight is None else {(leaf, key) for key in flight.keys}
+    return keys | {
+        (path, key)
+        for path, other in store.items()
+        for key, text in entries_of(other.meta).items()
+        if copy_target(kind_in(text)) in keys
+    }
 
 
 def audit(
     store: dict[str, Leaf],
-    referenced: set[str] | None = None,
+    cluster: Cluster | None = None,
     plugins: "Mapping[str, Kind] | None" = None,
+    *,
+    taking_up: str | None = None,
 ) -> Audit:
-    """The compliance check of the store; with referenced, the leaves the prd cluster's
-    ExternalSecrets reference, the orphan check too; with plugins, the kinds by name, each key's
-    args as its kind's plugin checks them (a manual key's credential type, design §6)."""
+    """The compliance check of the store; with cluster, the prd cluster or a snapshot of it, the
+    orphan check and the check of named rollout targets too; with plugins, the kinds by name, each
+    key's args as its kind's plugin checks them (a manual key's credential type, design §6).
+
+    taking_up: the leaf whose plan in flight is built from the result. What went from the cluster
+    since that plan started does not block it (design §3.3): no leaf it writes is an orphan, and no
+    entry it activates has a finding on a named target."""
     kinds = {
         path: {key: kind_in(entries_of(leaf.meta).get(key)) for key in leaf.keys}
         for path, leaf in store.items()
         if leaf.keys is not None
     }
-    orphaned = {} if referenced is None else orphans(store, kinds, referenced)
+    absent, orphaned = {}, {}
+    if cluster is not None:
+        spared = set() if taking_up is None else written_by(store, taking_up)
+        absent = absent_targets(store, {str(w) for w, _ in cluster.workloads}, spared)
+        orphaned = orphans(store, kinds, cluster.referenced() | {path for path, _ in spared})
     findings = [
         f
         for path in sorted(store)
-        for f in [*check_leaf(store[path], store, kinds, plugins or {}), *orphaned.get(path, [])]
+        for f in [
+            *check_leaf(store[path], store, kinds, plugins or {}),
+            *absent.get(path, []),
+            *orphaned.get(path, []),
+        ]
     ]
     result = Audit(findings, kinds)
     result.blocked_leaves = {f.leaf for f in findings if f.blocks is None}

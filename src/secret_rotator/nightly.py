@@ -214,7 +214,7 @@ class Night:
             return 1 if self.broken else 0
         self.store.update(live_store(self.bao, runs=True))
         self.left_up = self.state.read().vms
-        self.result = audit(self.store, self.cluster.referenced(), self.kinds)
+        self.result = audit(self.store, self.cluster, self.kinds)
         report(self.result, self.store, self.out)
         self.find_card()
         horizon = due_keys(self.store, self.result, self.today + HORIZON)

@@ -744,6 +744,20 @@ class TestTheStandingCard:
         finding = f"`{TRELLO}`: rotation_bearer-token: args: length: not a whole number from 1"
         assert f"- {finding}" in night.card()["description"]
 
+    def test_a_rollout_target_prd_does_not_hold_is_a_finding_on_it_until_it_is_back(self):
+        bao = world(due=(LEAF, TRELLO))
+        edit(bao.meta(COPY), "token", activate="k8s-rollout:app-prd/deployment/gone")
+        night = Night(bao)
+        assert night() == 0
+        finding = f"`{COPY}`: rotation_token: activate: the prd cluster has no "
+        assert f"- {finding}app-prd/deployment/gone" in night.card()["description"]
+        assert "token" not in state_of(bao, LEAF).stamps  # its primary is blocked
+        assert state_of(bao, TRELLO).stamps["bearer-token"] == TODAY.isoformat()
+        edit(bao.meta(COPY), "token", activate="k8s-rollout:app-prd/deployment/app")
+        assert night(now=NOW + DAY) == 0
+        assert state_of(bao, LEAF).stamps["token"] == (TODAY + DAY).isoformat()
+        assert "Nothing is open." in night.card()["description"]
+
     def test_youtrack_down_the_rotations_still_run_and_the_run_exits_non_zero(self):
         night = Night(world(due=(LEAF,)))
         night.youtrack.down = True

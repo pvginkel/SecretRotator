@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Mapping
 
 from secret_rotator.ansiblekey import AnsibleKey
-from secret_rotator.audit import Audit, Leaf, audit, exempt, live_store
+from secret_rotator.audit import Audit, Leaf, audit, live_store
 from secret_rotator.cluster import Cluster
 from secret_rotator.console import Console
 from secret_rotator.executor import Abandon, Executor, Outcome, PlanMismatch, Stand
@@ -414,8 +414,7 @@ def run_leaf(
         console.line(f"error: no leaf {leaf}")
         return 1
     flight = store[leaf].flight
-    referenced = None if cluster is None else cluster.referenced()
-    result = audit(store, exempt(store, leaf, referenced), kinds)
+    result = audit(store, cluster, kinds, taking_up=leaf)
     plans, unplanned = of_leaf(leaf, store, result, kinds, cluster)
     try:
         if flight is None:

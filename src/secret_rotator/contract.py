@@ -265,6 +265,18 @@ def _activate_problems(value: object) -> list[str]:
     return []
 
 
+def rollout_targets(text: str) -> list[str]:
+    """The workloads the entry's activate names, each once, as <ns>/<kind>/<name>; none for an
+    activate that is not well formed or that the entry's kind does not take."""
+    kind = kind_in(text)
+    if kind is None or "activate" not in takes(kind):
+        return []
+    value = load_entry(text).get("activate")
+    if _activate_problems(value):
+        return []
+    return list(dict.fromkeys(target for spec in parse_activate(value) for target in spec.targets))
+
+
 def _date_problems(value: object) -> list[str]:
     if not isinstance(value, str):
         return ["not a string"]

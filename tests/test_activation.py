@@ -1,8 +1,10 @@
 """The Kubernetes activation of a plan (design §4.3): auto derived live, the named specs built, the
 leaf's ExternalSecrets synced before every rollout, named rollouts included, one step per target
 and each once, every sync before every rollout; the consumers the stamp records; such a plan run,
-failed, rolled back and dry run by the executor; and a plan in flight rebuilt from what it derived
-when it started, so Retry and Abort complete once its targets are gone (design §4.5, 045's B10)."""
+failed, rolled back and dry run by the executor; a plan in flight rebuilt from what it derived
+when it started, so Resume, Retry and Abort complete once its targets are gone, those its entries
+name among them (design §4.5, 045's B10); and a key whose entry or copy names a workload prd does
+not hold, which no run starts."""
 
 import dataclasses
 import datetime
@@ -531,14 +533,82 @@ class TestAChangedCluster:
         assert bao.data(COPY)["token"] == f"SECRET-{COPY}-token"
         assert flight_of(bao, LEAF) is None
 
+    # Each names app-db in LEAF's plan: LEAF's own entry, or that of its copy.
+    NAMING = pytest.mark.parametrize("named_by", [LEAF, COPY])
+
+    def naming(self, named_by, activate="k8s-rollout:app-prd/statefulset/app-db"):
+        """The store with app-db named by the entry on one of LEAF's plan's two leaves, and no
+        other activation in that plan."""
+        store = store_of(eso__prd__app__prd__token="none", iac__copy="none")
+        edit(store[named_by].meta, "token", activate=activate)
+        return store
+
+    def gone(self, fake, bao, store):
+        """The StatefulSet deleted, which blocks LEAF's token for any other plan."""
+        del fake.objects["statefulsets", "app-prd", "app-db"]
+        assert audit(store, Cluster(fake.kube())).blocked(LEAF, "token")
+        return fake, bao
+
+    @NAMING
+    def test_retry_completes_once_a_workload_an_entry_names_is_deleted(self, named_by):
+        store = self.naming(named_by)
+        fake, bao = self.gone(*self.stopped(store), store)
+        code, out = self.take_up(fake, bao, "r")
+        assert code == 0, out
+        gone = "does not exist: nothing to roll out, counted as done"
+        assert f"✓ roll out app-prd/statefulset/app-db · {gone}" in out
+        assert f"Done: token of {LEAF} rotated." in out
+        assert state_of(bao, LEAF).status == "ok" and flight_of(bao, LEAF) is None
+
+    @NAMING
+    def test_abort_completes_once_a_workload_an_entry_names_is_deleted(self, named_by):
+        store = self.naming(named_by)
+        fake, bao = self.gone(*self.stopped(store), store)
+        code, out = self.take_up(fake, bao, "a", "y")
+        assert code == 0, out
+        gone = "does not exist: nothing to roll out, counted as done"
+        assert f"✓ again: roll out app-prd/statefulset/app-db · {gone}" in out
+        assert "Rolled back: the rotation of token is undone." in out
+        assert bao.data(LEAF)["token"] == f"SECRET-{LEAF}-token"
+        assert bao.data(COPY)["token"] == f"SECRET-{COPY}-token"
+        assert flight_of(bao, LEAF) is None
+
+    @NAMING
+    def test_resume_completes_once_a_workload_an_entry_names_is_deleted(self, named_by):
+        store = self.naming(
+            named_by, "manual:tell the reader,k8s-rollout:app-prd/statefulset/app-db"
+        )
+        fake = FakeCluster()
+        bao = fake_of(store)
+        _, outcome = run(bao, plan_of(store, fake), recorder=Recorder(Abandon.EXIT))
+        assert outcome is Outcome.EXITED
+        self.gone(fake, bao, store)
+        code, out = self.take_up(fake, bao, "r", "d")
+        assert code == 0, out
+        gone = "does not exist: nothing to roll out, counted as done"
+        assert f"✓ roll out app-prd/statefulset/app-db · {gone}" in out
+        assert state_of(bao, LEAF).status == "ok" and flight_of(bao, LEAF) is None
+
+    @NAMING
+    def test_no_run_starts_once_a_workload_an_entry_names_is_deleted(self, named_by):
+        store = self.naming(named_by)
+        bao = fake_of(store)
+        fake, _ = self.gone(FakeCluster(), bao, store)
+        before = len(bao.writes())
+        code, out = self.take_up(fake, bao, "y")
+        assert code == 1, out
+        where = "" if named_by == LEAF else f"{COPY}: "
+        why = "rotation_token: activate: the prd cluster has no app-prd/statefulset/app-db"
+        assert f"token: blocked: {where}{why}" in out
+        assert len(bao.writes()) == before and fake.patches() == []
+
     def orphaned(self):
         """LEAF without its copy, so its ExternalSecret's deletion makes it an orphan."""
         store = store_of()
         del store[COPY]
         fake, bao = self.stopped(store)
         del fake.objects["externalsecrets", "app-prd", "app-token"]
-        referenced = Cluster(fake.kube()).referenced()
-        assert LEAF in audit(store, referenced).blocked_leaves
+        assert LEAF in audit(store, Cluster(fake.kube())).blocked_leaves
         return fake, bao
 
     def test_retry_completes_once_its_external_secret_is_deleted(self):
@@ -574,7 +644,7 @@ class TestAChangedCluster:
         del store[COPY]
         fake, bao = self.exited(store)
         del fake.objects["externalsecrets", "app-prd", "app-token"]
-        assert LEAF in audit(store, Cluster(fake.kube()).referenced()).blocked_leaves
+        assert LEAF in audit(store, Cluster(fake.kube())).blocked_leaves
         return fake, bao
 
     def test_retry_completes_once_the_external_secret_of_a_plan_that_derived_none_is_deleted(self):
@@ -599,7 +669,7 @@ class TestAChangedCluster:
         )
         fake, bao = self.exited(store)
         del fake.objects["externalsecrets", "kubecoder-prd", "kubecoder-secret-catalog"]
-        assert CATALOG in audit(store, Cluster(fake.kube()).referenced()).blocked_leaves
+        assert CATALOG in audit(store, Cluster(fake.kube())).blocked_leaves
         code, out = self.take_up(fake, bao, "a", "y")
         assert code == 0, out
         assert "Rolled back: the rotation of token is undone." in out

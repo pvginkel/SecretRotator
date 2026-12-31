@@ -3,8 +3,8 @@ touches, and no value is read or printed."""
 
 import datetime
 
-from fake_cluster import TOKEN, FakeCluster
-from fake_openbao import ROLE_ID, SECRET_ID, FakeOpenBao
+from fake_cluster import TOKEN, FakeCluster, compliant_objects
+from fake_openbao import ROLE_ID, SECRET_ID, WRITTEN_AT, FakeOpenBao
 from fixtures import (
     COMPLIANT,
     FOREIGN,
@@ -20,12 +20,14 @@ from fixtures import (
 from secret_rotator import cli, registry
 from secret_rotator.audit import Leaf, audit, due_keys
 from secret_rotator.cluster import Cluster
+from secret_rotator.staging import InFlight
 
 ENV = {cli.ROLE_ID_ENV: ROLE_ID, cli.SECRET_ID_ENV: SECRET_ID, cli.K8S_TOKEN_ENV: TOKEN}
 OIDC = "eso/prd/app/prd/oidc"
 TOKEN_LEAF = "eso/prd/app/prd/token"
 TRELLO = "eso/prd/trello/prd/trello"
 BOT = "eso/prd/bot/prd/config"
+ES = "eso/prd/es/prd/creds"
 
 
 class TestContract:
@@ -476,7 +478,7 @@ class TestOrphans:
         return Cluster((fake or FakeCluster()).kube()).referenced()
 
     def orphans(self, store, fake=None):
-        result = audit(store, self.referenced(fake))
+        result = audit(store, Cluster((fake or FakeCluster()).kube()))
         return [str(f) for f in result.findings], result
 
     def without(self, *names):
@@ -531,9 +533,10 @@ class TestOrphans:
             {"token"},
             annotated({"token": {"kind": "random", "interval": "14d", "activate": "none"}}),
         )
-        findings, _ = self.orphans(store, FakeCluster([]))
-        # Nothing on the cluster: every eso/prd/ leaf is an orphan but the two whose copy is
-        # outside eso/prd/ (eso/prd/app/prd/token in iac/copy, eso/prd/yt/prd/webhook in
+        objects = [(r, o) for r, o in compliant_objects() if r != "externalsecrets"]
+        findings, _ = self.orphans(store, FakeCluster(objects))
+        # No ExternalSecret on the cluster: every eso/prd/ leaf is an orphan but the two whose copy
+        # is outside eso/prd/ (eso/prd/app/prd/token in iac/copy, eso/prd/yt/prd/webhook in
         # jenkins/youtrack); eso/dev/ and the rest of the mount are not checked.
         assert [f.split(":")[0] for f in findings] == [
             "eso/prd/app/prd/oidc",
@@ -556,3 +559,114 @@ class TestOrphans:
         run = Run(annotated_bao(), cluster=self.without(("trello-prd", "trello")))
         assert run("audit") == 1
         assert run.lines[0].startswith("eso/prd/trello/prd/trello: (consumers): an orphan")
+
+
+class TestNamedRolloutTargets:
+    """The check of named rollout targets (design §3.3): a workload an activate names that prd does
+    not hold is a finding on the key's entry."""
+
+    GONE = "k8s-rollout:app-prd/deployment/gone"
+
+    def audit(self, store, fake=None, **options):
+        result = audit(store, Cluster((fake or FakeCluster()).kube()), **options)
+        return [str(f) for f in result.findings], result
+
+    def test_named_workloads_prd_holds_are_no_finding(self):
+        store = compliant_store()
+        named = "k8s-rollout:es-prd/deployment/a,es-prd/statefulset/b,app-prd/daemonset/app-agent"
+        edit(store[ES].meta, "password", activate=named)
+        assert self.audit(store)[0] == []
+
+    def test_each_one_prd_does_not_hold_is_a_finding_that_names_it_and_blocks_its_key(self):
+        fake = FakeCluster()
+        del fake.objects["deployments", "es-prd", "a"]
+        del fake.objects["statefulsets", "es-prd", "b"]
+        findings, result = self.audit(compliant_store(), fake)
+        assert findings == [
+            f"{ES}: rotation_password: activate: the prd cluster has no es-prd/deployment/a",
+            f"{ES}: rotation_password: activate: the prd cluster has no es-prd/statefulset/b",
+        ]
+        assert result.blocked_keys == {(ES, "password")} and result.blocked_leaves == set()
+        assert set(result.entries[ES]) == {"username"}
+
+    def test_the_name_is_looked_up_among_the_workloads_of_its_kind_and_namespace(self):
+        for target in ("es-prd/statefulset/a", "es-prd/daemonset/a", "app-prd/deployment/a"):
+            store = compliant_store()
+            edit(store[ES].meta, "password", activate=f"k8s-rollout:{target}")
+            assert self.audit(store)[0] == [
+                f"{ES}: rotation_password: activate: the prd cluster has no {target}"
+            ]
+
+    def test_one_a_copy_s_entry_names_blocks_the_primary_on_any_leaf(self):
+        store = compliant_store()
+        edit(store["iac/copy"].meta, "token", activate=self.GONE)
+        findings, result = self.audit(store)
+        assert findings == [
+            "iac/copy: rotation_token: activate: the prd cluster has no app-prd/deployment/gone"
+        ]
+        assert result.blocked_keys == {("iac/copy", "token"), (TOKEN_LEAF, "token")}
+
+    def test_it_is_a_finding_beside_the_entry_s_others(self):
+        store = compliant_store()
+        edit(store[TOKEN_LEAF].meta, "token", interval="soon", activate=self.GONE)
+        assert self.audit(store)[0] == [
+            f"{TOKEN_LEAF}: rotation_token: interval: 'soon' is not <n>d or never",
+            f"{TOKEN_LEAF}: rotation_token: activate: the prd cluster has no "
+            "app-prd/deployment/gone",
+        ]
+
+    def test_a_stale_entry_s_targets_are_not_looked_up(self):
+        store = compliant_store()
+        edit(store["shared/wifi"].meta, "public", kind="random", activate=self.GONE)
+        findings, result = self.audit(store)
+        assert findings == ["shared/wifi: rotation_public: stale: the leaf has no key 'public'"]
+        assert result.blocked_keys == set()
+
+    def test_targets_auto_derives_are_not_looked_up(self):
+        objects = [
+            (r, o)
+            for r, o in compliant_objects()
+            if r == "externalsecrets" or o["metadata"]["namespace"] == "es-prd"
+        ]
+        assert self.audit(compliant_store(), FakeCluster(objects))[0] == []
+
+    def test_without_the_cluster_none_is_looked_up(self):
+        store = compliant_store()
+        edit(store[TOKEN_LEAF].meta, "token", activate=self.GONE)
+        assert audit(store).findings == []
+
+    def test_the_live_audit_reports_one(self):
+        fake = FakeCluster()
+        del fake.objects["deployments", "es-prd", "a"]
+        run = Run(annotated_bao(), cluster=fake)
+        assert run("audit") == 1
+        assert run.lines[0] == (
+            f"{ES}: rotation_password: activate: the prd cluster has no es-prd/deployment/a"
+        )
+
+    def test_a_plan_in_flight_is_spared_the_findings_on_the_entries_it_activates_alone(self):
+        store = compliant_store()
+        for leaf, key in (
+            (TOKEN_LEAF, "token"),
+            ("iac/copy", "token"),
+            (OIDC, "client_secret"),
+            (TRELLO, "bearer-token"),
+            (TRELLO, "token"),
+        ):
+            edit(store[leaf].meta, key, activate=self.GONE)
+        store[TOKEN_LEAF].flight = InFlight("random", ("token",), "kv.write", WRITTEN_AT)
+        store[TRELLO].flight = InFlight("random", ("bearer-token",), "kv.write", WRITTEN_AT)
+        every = {(TOKEN_LEAF, "token"), ("iac/copy", "token"), (OIDC, "client_secret")} | {
+            (TRELLO, "bearer-token"),
+            (TRELLO, "token"),
+        }
+        for taking_up, spared in (
+            (None, set()),
+            (TOKEN_LEAF, {(TOKEN_LEAF, "token"), ("iac/copy", "token")}),
+            (TRELLO, {(TRELLO, "bearer-token")}),
+            (OIDC, set()),  # no plan in flight
+        ):
+            _, result = self.audit(store, taking_up=taking_up)
+            assert result.blocked_keys == every - spared, taking_up
+            for leaf, key in every:
+                assert (key in result.entries[leaf]) == ((leaf, key) in spared), taking_up

@@ -655,16 +655,16 @@ class TestOffline:
             "it or a leaf it is copied into" in self.lines
         )
 
-    def test_a_named_rollout_target_the_snapshot_does_not_hold_fails_the_plan(self):
+    def test_a_named_rollout_target_the_snapshot_does_not_hold_blocks_its_key(self):
         seed = yaml.safe_load(self.seed.read_text())
         token = seed["eso/prd/app/prd/token"]["keys"]["token"]
         token["activate"] = "k8s-rollout:app-prd/deployment/app,app-prd/deployment/gone"
         self.seed.write_text(yaml.safe_dump(seed, sort_keys=False))
-        assert self.plan("eso/prd/app/prd/token", self.snapshot()) == 1
-        assert self.lines[2] == (
-            "      cannot be built: eso/prd/app/prd/token: the snapshot holds no rollout target "
+        assert self.plan("eso/prd/app/prd/token", self.snapshot()) == 0
+        assert self.lines[1:] == [
+            "  token: blocked: rotation_token: activate: the prd cluster has no "
             "app-prd/deployment/gone"
-        )
+        ]
 
     def test_a_snapshot_holding_a_secret_is_refused(self):
         doc = snapshot()

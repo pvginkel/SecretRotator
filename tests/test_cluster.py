@@ -143,8 +143,10 @@ class TestSnapshot:
         for leaf in sorted(live.referenced()):
             assert taken.external_secrets(leaf) == live.external_secrets(leaf)
             assert taken.consumers(leaf) == live.consumers(leaf)
-        assert taken.snapshot and taken.kube is None
-        assert not live.snapshot
+        assert taken.workloads and sorted(w for w, _ in taken.workloads) == sorted(
+            w for w, _ in live.workloads
+        )
+        assert taken.kube is None
 
     def test_kubectl_lists_the_kinds_it_holds(self):
         listed = [resource.partition(".")[0] for resource in SNAPSHOT.split(",")]

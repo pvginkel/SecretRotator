@@ -764,7 +764,7 @@ def test_a_rotation_of_alertmanager_s_token_syncs_its_copy_and_leaves_alertmanag
     cluster = Cluster.of_snapshot(path)
     kinds = registry.load()
     store = ann.offline_store(Path(str(ann.DEFAULT_KEYS)), seed, print)
-    result = aud.audit(store, cluster.referenced(), kinds)
+    result = aud.audit(store, cluster, kinds)
     plan = make(kinds, REGISTRATIONS, "random", ["alertmanager-token"], result, cluster)
     assert [step.id for step in plan.steps] == [
         "random.generate:alertmanager-token",
@@ -944,7 +944,7 @@ def test_against_a_snapshot_of_prd_a_terraform_marker_commits_syncs_proves_resta
     cluster = Cluster.of_snapshot(path)
     kinds = registry.load()
     store = ann.offline_store(Path(str(ann.DEFAULT_KEYS)), seed, print)
-    result = aud.audit(store, cluster.referenced(), kinds)
+    result = aud.audit(store, cluster, kinds)
     plan = make(kinds, f"rotator/terraform/{at}", "terraform", [key], result, cluster)
     assert [step.id for step in plan.steps] == [
         f"terraform.marker:{key}",

@@ -208,6 +208,21 @@ class TestTheNightlyRun:
         }
         assert gateway.value("nightly", "secret_rotator_run_duration_seconds") >= 0
 
+    def test_a_key_blocked_by_a_named_target_prd_does_not_hold_keeps_its_stamp_and_due_day(self):
+        bao = world(due=())
+        put_state(bao, LEAF, stamps={"token": (TODAY - 20 * DAY).isoformat()})
+        edit(bao.leaves[LEAF]["meta"], "token", activate="k8s-rollout:app-prd/deployment/gone")
+        night = Night(bao)
+        assert night() == 0
+        gateway = night.cluster.pushgateway
+        message = "activate: the prd cluster has no app-prd/deployment/gone"
+        finding = {"leaf": LEAF, "key": "rotation_token", "message": message}
+        assert gateway.value("audit", "secret_rotation_finding", **finding) == 1
+        key = key_of(LEAF, "token", "random")
+        stamped = gateway.value("state", "secret_rotation_last_rotated_timestamp", **key)
+        due = gateway.value("state", "secret_rotation_due_timestamp", **key)
+        assert (stamped, due) == (metrics.day(TODAY - 20 * DAY), metrics.day(TODAY - 6 * DAY))
+
     def test_a_dry_run_says_so_and_counts_the_plans_it_would_have_run(self):
         night = Night()
         assert night(dry_run=True) == 0

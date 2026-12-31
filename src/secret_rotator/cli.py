@@ -245,8 +245,7 @@ def main(
             store = ann.offline_store(args.keys, ann.load_seed(seed_path), out)
             if args.command == "plan":
                 cluster = None if args.snapshot is None else Cluster.of_snapshot(args.snapshot)
-                referenced = None if cluster is None else cluster.referenced()
-                result = aud.audit(store, referenced, kinds)
+                result = aud.audit(store, cluster, kinds)
                 return terminal.print_leaf(out, args.path, store, result, kinds, today, cluster)
             return aud.report(aud.audit(store, plugins=kinds), store, out)
         seed = ann.load_seed(seed_path) if args.command == "annotate" else None
@@ -290,7 +289,7 @@ def main(
             metrics.push_state(bao, kinds, cluster.kube, out)
             return code
         store = aud.live_store(bao, runs=args.command == "plan")
-        result = aud.audit(store, cluster.referenced(), kinds)
+        result = aud.audit(store, cluster, kinds)
         if args.command == "plan":
             return terminal.print_leaf(out, args.path, store, result, kinds, today, cluster)
         return aud.report(result, store, out)
