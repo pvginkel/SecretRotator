@@ -4,29 +4,25 @@ JWK provisioner's public key and its private key encrypted under the provisioner
 with a password. step-ca has no remote provisioner API here: its ca.json has no
 authority.enableAdmin. No error carries a password or a private key."""
 
-import functools
-import http.client
 import json
 import os
-import ssl
 import subprocess
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable
 
+from secret_rotator import exchange
 from secret_rotator.ansiblesteps import redact
 
 # step-ca's URL. The iac image trusts the homelab root and carries step-cli (Ansible
 # support/iac-image/Dockerfile).
 BASE = "https://ca.home"
 STEP = ("step",)
-TIMEOUT = 30  # seconds: a request's, and a decrypt's
+TIMEOUT = 30  # seconds: a decrypt's
 # The members that make a JWK the key it is, public or private: RFC 7638 §3.2, by its kty.
 MATERIAL = {"EC": ("crv", "kty", "x", "y"), "OKP": ("crv", "kty", "x"), "RSA": ("e", "kty", "n")}
 
 
-class StepCaError(Exception):
+class StepCaError(exchange.RequestFailed):
     """What keeps the kind from reading a key or opening it, in one sentence."""
 
 
@@ -49,27 +45,16 @@ class StepCa:
         self, base: str = BASE, opener: Callable | None = None, step: tuple[str, ...] = STEP
     ):
         self.base = base.rstrip("/")
-        self.open = opener or functools.partial(
-            urllib.request.urlopen, context=ssl.create_default_context(), timeout=TIMEOUT
-        )
+        self.open = opener or exchange.opener()
         self.step = step
 
     def _get(self, path: str) -> dict:
         url = self.base + path
-        req = urllib.request.Request(url, headers={"Accept": "application/json"})
-        try:
-            with self.open(req) as resp:
-                raw = resp.read()
-        except urllib.error.HTTPError as e:
-            raise StepCaError(f"GET {url}: HTTP {e.code}") from None
-        except urllib.error.URLError as e:
-            raise StepCaError(f"GET {url}: transport error: {e.reason}") from None
-        except (OSError, http.client.HTTPException) as e:
-            raise StepCaError(f"GET {url}: transport error: {e!r}") from None
-        try:
-            doc = json.loads(raw)
-        except ValueError:
-            raise StepCaError(f"GET {url}: not a JSON answer") from None
+        accept = {"Accept": "application/json"}
+        answer = exchange.send(self.open, StepCaError, f"GET {url}", "GET", url, headers=accept)
+        if not answer.ok:
+            raise answer.failed()
+        doc = answer.json()
         if not isinstance(doc, dict) or not isinstance(doc.get("provisioners"), list):
             raise StepCaError(f"GET {url}: not step-ca's list of provisioners")
         return doc

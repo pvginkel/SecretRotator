@@ -13,6 +13,7 @@ import urllib.error
 from pathlib import Path
 
 import pytest
+from answers import garbled
 from fake_cluster import FakeCluster, externalsecret, pod_spec, snapshot, workload
 from fake_kubecoder import BASE, CLIENT, CLIENTS, CREDENTIALS, OLD, FakeController, FakeResponse
 from fixtures import edit
@@ -373,6 +374,16 @@ class TestTheRuns:
         assert world.failure().error == (
             f"POST {CLIENTS}: transport error: TimeoutError('timed out')"
         )
+        with pytest.raises(AbortRefused, match=NO_UNDO):
+            executor.abort()
+
+    def test_a_mint_answered_with_no_json_cannot_be_aborted(self):
+        world = World()
+        world.kind = KubeCoderClient(opener=garbled(world.controller, "POST", CLIENTS))
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        assert world.failure().error == f"POST {CLIENTS}: HTTP 200, not a JSON answer"
+        assert world.controller.minted == 1
         with pytest.raises(AbortRefused, match=NO_UNDO):
             executor.abort()
 

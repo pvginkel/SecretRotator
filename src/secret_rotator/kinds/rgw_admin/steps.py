@@ -6,7 +6,8 @@ access key id names a key without being one."""
 
 import json
 
-from secret_rotator.kinds.rgw_admin.rgw import CACHE_BOUND, CACHE_POLL, Gateway, Key, RgwError
+from secret_rotator.exchange import refused
+from secret_rotator.kinds.rgw_admin.rgw import CACHE_BOUND, CACHE_POLL, Gateway, Key
 from secret_rotator.model import Context, Step, StepFailed, not_landed, value_name, wait
 from secret_rotator.openbao import OpenBao
 
@@ -32,10 +33,6 @@ def added(ctx: Context) -> Key:
     if access is None or secret is None:
         raise StepFailed("no new key is staged")
     return Key(access, secret)
-
-
-def refused(e: Exception) -> bool:
-    return isinstance(e, RgwError) and e.refused
 
 
 class RgwStep(Step):
@@ -96,18 +93,20 @@ class Mint(RgwStep):
                 for lost in sorted(set(keys) - before):
                     admin.remove_key(self.uid, lost)
                 sending = True
-                new = [k for k in admin.add_key(self.uid) if k.access not in before]
-                if len(new) != 1:
-                    raise StepFailed(f"RGW answered {len(new)} new keys of {self.uid}, not one")
-                if not new[0].secret:
-                    raise StepFailed(f"RGW answered the new key {new[0].access} without its secret")
-                ctx.stage(value_name(SECRET), new[0].secret)
-                ctx.stage(value_name(ACCESS), new[0].access)
-                keys = admin.keys(self.uid)
+                after = admin.add_key(self.uid)
         except Exception as e:
             if fresh and (not sending or refused(e)):
                 raise not_landed(e) from e
             raise
+        if fresh:
+            new = [k for k in after if k.access not in before]
+            if len(new) != 1:
+                raise StepFailed(f"RGW answered {len(new)} new keys of {self.uid}, not one")
+            if not new[0].secret:
+                raise StepFailed(f"RGW answered the new key {new[0].access} without its secret")
+            ctx.stage(value_name(SECRET), new[0].secret)
+            ctx.stage(value_name(ACCESS), new[0].access)
+            keys = admin.keys(self.uid)
         access = ctx.staged(value_name(ACCESS))
         if access not in keys:
             raise StepFailed(f"RGW lists no key {access} of {self.uid}")
@@ -175,16 +174,16 @@ class Delete(RgwStep):
             if old in keys:
                 sending = True
                 admin.remove_key(self.uid, old)
-
-                def listed() -> str | None:
-                    still = old in admin.keys(self.uid)
-                    return f"{admin.endpoint} still lists key {old}" if still else None
-
-                wait(self.gateway, ctx, CACHE_BOUND, CACHE_POLL, listed, f"key {old} is not gone")
         except Exception as e:
             if not sending or refused(e):
                 raise not_landed(e) from e
             raise
         if not sending:
             return f"key {old} was removed already"
+
+        def listed() -> str | None:
+            still = old in admin.keys(self.uid)
+            return f"{admin.endpoint} still lists key {old}" if still else None
+
+        wait(self.gateway, ctx, CACHE_BOUND, CACHE_POLL, listed, f"key {old} is not gone")
         return f"removed key {old} of {self.uid}"

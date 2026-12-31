@@ -4,6 +4,7 @@ logged in as the service account with a key file of the leaf's: the one it held 
 or the one the plan created. No detail or error they report carries a key's private half; an id
 names a key without being one."""
 
+from secret_rotator.exchange import refused
 from secret_rotator.kinds.google_sa_key.google import Account, Google, GoogleError, Key, parse
 from secret_rotator.model import Context, Step, StepFailed, not_landed, value_name, wait
 
@@ -40,10 +41,6 @@ def login(google: Google, key: Key, what: str) -> Account:
         if not e.refused:
             raise
         raise StepFailed(f"Google refuses {what}: {e}") from None
-
-
-def refused(e: Exception) -> bool:
-    return isinstance(e, GoogleError) and e.refused
 
 
 class Mint(Step):
@@ -179,13 +176,12 @@ class Delete(Step):
                 except GoogleError as e:
                     if e.status != 404:
                         raise
-            left = account.key_ids()
         except Exception as e:
             if not sending or refused(e):
                 raise not_landed(e) from e
             raise
-        if old in left:
-            raise StepFailed(f"Google still lists key {old} after its delete")
         if not sending:
             return f"key {old} was deleted already"
+        if old in account.key_ids():
+            raise StepFailed(f"Google still lists key {old} after its delete")
         return f"deleted key {old}"

@@ -469,6 +469,20 @@ class TestTheRuns:
         assert world.rgw.keys(UID) == world.initial
         assert world.held() == world.made
 
+    def test_an_add_whose_check_rgw_refuses_is_undone(self):
+        world = World()
+        world.rgw.before[ADD] = lambda names: world.rgw.refused.update({INFO: (403, "Denied")})
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        assert (world.failure().step.id, world.failure().error) == (
+            MINT,
+            f"GET {PRD.endpoints[0]}/admin/user: HTTP 403: Denied",
+        )
+        assert len(world.rgw.keys(UID)) == len(world.initial) + 1
+        world.rgw.refused.clear()
+        assert executor.abort() is Outcome.ROLLED_BACK
+        assert world.rgw.keys(UID) == world.initial and world.held() == world.made
+
     def test_a_new_key_rgw_does_not_take_rolls_back_to_the_old(self):
         world = World()
         world.rgw.refuse = lambda method, op, access: (
@@ -531,6 +545,15 @@ class TestTheRuns:
         assert executor.run() is Outcome.DONE
         assert world.finished(DELETE) == f"key {world.made.access} was removed already"
         assert state_of(world.bao, PRD_LEAF).stamps == {k: "2026-10-05" for k in KEYS}
+
+    def test_a_removal_whose_check_rgw_refuses_has_landed(self):
+        world = World()
+        world.rgw.before[REMOVE] = lambda names: world.rgw.refused.update({INFO: (403, "Denied")})
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        assert world.failure().step.id == DELETE
+        assert world.made.access not in world.rgw.keys(UID)
+        assert executor.abort_blocker() == "a removed RGW key cannot be restored"
 
 
 class TestDev:

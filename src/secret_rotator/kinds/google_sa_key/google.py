@@ -5,20 +5,16 @@ created and deleted. Google lists a key by its id, never with its private half, 
 create's answer carries. No request or error carries a key's private half or an access token."""
 
 import base64
-import functools
-import http.client
 import json
-import ssl
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
+from secret_rotator import exchange
 from secret_rotator.model import StepFailed
 
 TOKEN_URI = "https://oauth2.googleapis.com/token"  # also the assertion's audience
@@ -26,21 +22,11 @@ IAM = "https://iam.googleapis.com/v1"
 SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 LIFETIME = 3600  # seconds from an assertion's iat to its exp: Google's maximum
-TIMEOUT = 30
 
 
-class GoogleError(StepFailed):
-    """A request Google refused (status set) or a transport failure (status None). A StepFailed,
-    so a step reports it by its one sentence, which carries Google's own message."""
-
-    def __init__(self, message: str, status: int | None = None):
-        super().__init__(message)
-        self.status = status
-
-    @property
-    def refused(self) -> bool:
-        """Whether Google refused the request, which then changed nothing: a 4xx answer."""
-        return self.status is not None and 400 <= self.status < 500
+class GoogleError(exchange.RequestFailed, StepFailed):
+    """A request Google did not take, or did not answer. A StepFailed, so a step reports it by its
+    one sentence, which carries Google's own message."""
 
 
 @dataclass(frozen=True)
@@ -87,20 +73,13 @@ def assertion(key: Key, now: int) -> str:
     return (signed + b"." + _b64(signature)).decode()
 
 
-def _message(raw: bytes) -> str:
-    """Google's words for a refusal: the token endpoint's error and error_description, or the IAM
-    API's error message."""
-    try:
-        doc = json.loads(raw)
-    except ValueError:
-        return ""
-    error = doc.get("error") if isinstance(doc, dict) else None
+def _message(said: dict) -> object:
+    """Google's words for a refusal, in an error answer's JSON: the token endpoint's error and
+    error_description, or the IAM API's error message."""
+    error, why = said.get("error"), said.get("error_description")
     if isinstance(error, dict):
-        return error.get("message") or ""
-    if isinstance(error, str):
-        why = doc.get("error_description")
-        return f"{error}: {why}" if why else error
-    return ""
+        return error.get("message")
+    return f"{error}: {why}" if why else error
 
 
 class Google:
@@ -113,34 +92,21 @@ class Google:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ):
-        self.open = opener or functools.partial(
-            urllib.request.urlopen, context=ssl.create_default_context(), timeout=TIMEOUT
-        )
+        self.open = opener or exchange.opener()
         self.sleep = sleep
         self.clock = clock
 
     def request(
         self, method: str, url: str, data: bytes | None = None, headers: dict | None = None
     ) -> dict:
-        """The JSON answer, {} when it has no body; any status >= 400 is raised."""
+        """The JSON answer, {} when it has no body; any status but a 2xx is raised."""
         shown = urllib.parse.urlsplit(url).path
-        req = urllib.request.Request(url, method=method, data=data, headers=headers or {})
-        try:
-            with self.open(req) as resp:
-                raw = resp.read()
-        except urllib.error.HTTPError as e:
-            why = _message(e.read())
-            raise GoogleError(
-                f"{method} {shown}: HTTP {e.code}" + (f": {why}" if why else ""), e.code
-            ) from None
-        except urllib.error.URLError as e:
-            raise GoogleError(f"{method} {shown}: transport error: {e.reason}") from None
-        except (OSError, http.client.HTTPException) as e:
-            raise GoogleError(f"{method} {shown}: transport error: {e!r}") from None
-        try:
-            return json.loads(raw) if raw else {}
-        except ValueError:
-            raise GoogleError(f"{method} {shown}: not a JSON answer") from None
+        answer = exchange.send(
+            self.open, GoogleError, f"{method} {shown}", method, url, data, headers
+        )
+        if not answer.ok:
+            raise answer.failed(_message(answer.said()))
+        return answer.json() if answer.body else {}
 
     def login(self, key: Key) -> "Account":
         """The key's account, under the access token Google answers an assertion the key signs."""

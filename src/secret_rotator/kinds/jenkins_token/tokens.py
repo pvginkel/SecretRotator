@@ -5,7 +5,6 @@ generateNewToken and revoke, which an account may call on its own tokens without
 adminCanGenerateNewTokens."""
 
 import html.parser
-import json
 import urllib.parse
 from dataclasses import dataclass
 
@@ -72,11 +71,7 @@ def generate(jenkins: Jenkins, user: str, name: str) -> tuple[str, str]:
     """A new token of the account, named name, which never expires: its uuid and its value. Jenkins
     answers a refusal of its own as HTTP 200 with status error, raised here with that status."""
     path = f"{user_path(user)}/{PROPERTY}/generateNewToken"
-    _, _, raw = jenkins.call("POST", path, _form({"newTokenName": name}), FORM)
-    try:
-        doc = json.loads(raw)
-    except ValueError:
-        raise JenkinsError(f"POST {path}: not a JSON answer") from None
+    doc = jenkins.post(path, _form({"newTokenName": name}), FORM)
     if doc.get("status") != "ok":
         raise JenkinsError(f"POST {path}: Jenkins answers {doc.get('message')}", 200)
     return doc["data"]["tokenUuid"], doc["data"]["tokenValue"]

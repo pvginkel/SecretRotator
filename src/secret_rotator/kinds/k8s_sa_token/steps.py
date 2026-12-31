@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from secret_rotator.devcluster import held
+from secret_rotator.exchange import refused
 from secret_rotator.kinds.k8s_sa_token.tokens import claims, replaced, successor, tokens_of
 from secret_rotator.kube import Kube, KubeError
 from secret_rotator.model import Context, Step, StepFailed, not_landed, value_name, wait
@@ -141,11 +142,6 @@ def reviewed(kube: Kube) -> str | None:
             raise
         return None
     return doc["status"]["userInfo"]["username"]
-
-
-def refused(e: Exception) -> bool:
-    """A request the apiserver answered with a refusal (4xx), which changed nothing."""
-    return isinstance(e, KubeError) and e.status is not None and e.status < 500
 
 
 class OnCluster(Step):

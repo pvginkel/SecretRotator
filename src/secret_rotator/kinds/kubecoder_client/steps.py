@@ -82,7 +82,7 @@ class Mint(Step):
             try:
                 credential = self.kubecoder.mint(old, self.client)
             except KubeCoderError as e:
-                if e.status is not None and e.status < 500:
+                if e.refused:
                     raise not_landed(e) from e
                 raise
             ctx.stage(name, credential)

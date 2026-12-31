@@ -1,39 +1,25 @@
 """OpenBao's HTTP API, as much of it as the rotator uses: srviac's iac image has no bao CLI."""
 
 import datetime
-import functools
-import http.client
 import json
-import ssl
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from secret_rotator import exchange
 from secret_rotator.contract import MOUNT, is_working_leaf
 
 # The listener port through the leader-tracking VIP (design §8). The 443 front door passes clients
 # on as 127.0.0.1, which the rotator AppRole's secret_id_bound_cidrs refuses.
 ADDR = "https://secrets.home:8200"
-TIMEOUT = 30
 # A client logged in by AppRole logs in again this many seconds before its token's lease ends: the
 # rotator's token lives 1 h from login and cannot renew itself (its policy has no token paths).
 RELOGIN_MARGIN = 300
 
 
-class OpenBaoError(Exception):
-    """A refused request (status set) or a transport failure (status None)."""
-
-    def __init__(self, message: str, status: int | None = None):
-        super().__init__(message)
-        self.status = status
-
-    @property
-    def refused(self) -> bool:
-        """Whether OpenBao refused the request, which then changed nothing: a 4xx answer."""
-        return self.status is not None and 400 <= self.status < 500
+class OpenBaoError(exchange.RequestFailed):
+    """A request OpenBao did not take, or did not answer."""
 
 
 @dataclass(frozen=True)
@@ -63,9 +49,7 @@ class OpenBao:
     ):
         self.addr = addr.rstrip("/")
         self.token = token
-        self.open = opener or functools.partial(
-            urllib.request.urlopen, context=ssl.create_default_context(), timeout=TIMEOUT
-        )
+        self.open = opener or exchange.opener()
         self.clock = clock
         # The leaf whose role_id and secret_id the client logs in with again when its token's
         # lease ends; None: it never logs in again.
@@ -84,7 +68,7 @@ class OpenBao:
         query: dict[str, str] | None = None,
         content_type: str = "application/json",
     ) -> tuple[int, dict | None]:
-        """The status and the JSON answer; a 404 is returned, any other status >= 400 raised."""
+        """The status and the JSON answer; a 404 is returned, any other status but a 2xx raised."""
         self._fresh()
         url = f"{self.addr}/v1/{urllib.parse.quote(path)}"
         if query:
@@ -92,32 +76,15 @@ class OpenBao:
         headers = {"Content-Type": content_type}
         if self.token is not None:
             headers["X-Vault-Token"] = self.token
-        req = urllib.request.Request(
-            url,
-            method=method,
-            data=None if body is None else json.dumps(body).encode(),
-            headers=headers,
+        data = None if body is None else json.dumps(body).encode()
+        answer = exchange.send(
+            self.open, OpenBaoError, f"{method} {path}", method, url, data, headers
         )
-        try:
-            with self.open(req) as resp:
-                status, raw = resp.status, resp.read()
-        except urllib.error.HTTPError as e:
-            status, raw = e.code, e.read()
-        except urllib.error.URLError as e:
-            raise OpenBaoError(f"{method} {path}: transport error: {e.reason}") from None
-        except (OSError, http.client.HTTPException) as e:
-            raise OpenBaoError(f"{method} {path}: transport error: {e!r}") from None
-        try:
-            doc = json.loads(raw) if raw else None
-        except ValueError:
-            message = f"{method} {path}: HTTP {status}, not a JSON answer"
-            raise OpenBaoError(message, status) from None
-        if status >= 400 and status != 404:
-            errors = "; ".join(" ".join(e.split()) for e in (doc or {}).get("errors", []))
-            raise OpenBaoError(
-                f"{method} {path}: HTTP {status}" + (f": {errors}" if errors else ""), status
-            )
-        return status, doc
+        doc = answer.json() if answer.body else None
+        if not answer.ok and answer.status != 404:
+            errors = answer.said().get("errors", [])
+            raise answer.failed("; ".join(" ".join(e.split()) for e in errors))
+        return answer.status, doc
 
     def _fresh(self) -> None:
         """Logs in again when the token's lease is about to end, or has ended while nothing was

@@ -4,38 +4,18 @@
 Every request logs in by basic auth."""
 
 import base64
-import functools
-import http.client
 import json
-import urllib.error
-import urllib.request
 from collections.abc import Callable
 
+from secret_rotator import exchange
 from secret_rotator.model import StepFailed
 
-TIMEOUT = 30
 REFUSED = 401  # the status of a login Elasticsearch refuses
 
 
-class ElasticsearchError(StepFailed):
-    """A refused request (status set) or a transport failure (status None). A StepFailed, so a
-    step reports it by its one sentence, which carries Elasticsearch's own reason and never a
-    password."""
-
-    def __init__(self, message: str, status: int | None = None):
-        super().__init__(message)
-        self.status = status
-
-
-def _said(raw: bytes) -> str:
-    """What Elasticsearch's error answer says: its error's reason."""
-    try:
-        doc = json.loads(raw)
-    except ValueError:
-        return ""
-    error = doc.get("error") if isinstance(doc, dict) else None
-    said = error.get("reason") if isinstance(error, dict) else error
-    return f": {said}" if isinstance(said, str) else ""
+class ElasticsearchError(exchange.RequestFailed, StepFailed):
+    """A request Elasticsearch did not take, or did not answer. A StepFailed, so a step reports it
+    by its one sentence, which carries Elasticsearch's own reason and never a password."""
 
 
 class Elasticsearch:
@@ -43,36 +23,31 @@ class Elasticsearch:
 
     def __init__(self, base: str, opener: Callable | None = None):
         self.base = base.rstrip("/")
-        self.open = opener or functools.partial(urllib.request.urlopen, timeout=TIMEOUT)
+        self.open = opener or exchange.opener()
 
     def _call(
         self, method: str, path: str, login: str, password: str, body: object = None
     ) -> object:
-        """The JSON answer; any status >= 400 is raised."""
+        """The JSON answer; any status but a 2xx is raised."""
         basic = base64.b64encode(f"{login}:{password}".encode()).decode()
         headers = {"Authorization": f"Basic {basic}", "Accept": "application/json"}
         data = None
         if body is not None:
             data = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(self.base + path, method=method, data=data, headers=headers)
-        try:
-            with self.open(req) as resp:
-                status, raw = resp.status, resp.read()
-        except urllib.error.HTTPError as e:
-            raise ElasticsearchError(
-                f"{method} {path}: HTTP {e.code}{_said(e.read())}", e.code
-            ) from None
-        except urllib.error.URLError as e:
-            raise ElasticsearchError(f"{method} {path}: transport error: {e.reason}") from None
-        except (OSError, http.client.HTTPException) as e:
-            raise ElasticsearchError(f"{method} {path}: transport error: {e!r}") from None
-        try:
-            return json.loads(raw)
-        except ValueError:
-            raise ElasticsearchError(
-                f"{method} {path}: HTTP {status}, not a JSON answer", status
-            ) from None
+        answer = exchange.send(
+            self.open,
+            ElasticsearchError,
+            f"{method} {path}",
+            method,
+            self.base + path,
+            data,
+            headers,
+        )
+        if not answer.ok:
+            error = answer.said().get("error")
+            raise answer.failed(error.get("reason") if isinstance(error, dict) else error)
+        return answer.json()
 
     def authenticate(self, login: str, password: str) -> dict:
         """The user the login is: its username and roles."""

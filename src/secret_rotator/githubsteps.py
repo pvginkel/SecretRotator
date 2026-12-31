@@ -196,7 +196,7 @@ class Commit(Step):
                 if e.status == 409:
                     ctx.progress(f"{path} changed as it was committed: reading it again")
                     continue
-                if e.status is not None and e.status < 500:
+                if e.refused:
                     raise not_landed(e) from e
                 raise
             ctx.stage(self.staged, sha)

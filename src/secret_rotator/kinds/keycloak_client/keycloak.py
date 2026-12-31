@@ -2,39 +2,16 @@
 where a service-account client logs in by the client_credentials grant, and the admin API's
 clients and their secrets under that login's token."""
 
-import functools
-import http.client
-import json
-import ssl
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable
 
+from secret_rotator import exchange
 from secret_rotator.model import StepFailed
 
-TIMEOUT = 30
 
-
-class KeycloakError(StepFailed):
-    """A refused request (status set) or a transport failure (status None). A StepFailed, so a
-    step reports it by its one sentence, which carries Keycloak's own error and never a secret."""
-
-    def __init__(self, message: str, status: int | None = None):
-        super().__init__(message)
-        self.status = status
-
-
-def _said(raw: bytes) -> str:
-    """What Keycloak's error answer says: its error_description, errorMessage or error."""
-    try:
-        doc = json.loads(raw)
-    except ValueError:
-        return ""
-    if not isinstance(doc, dict):
-        return ""
-    said = doc.get("error_description") or doc.get("errorMessage") or doc.get("error")
-    return f": {said}" if isinstance(said, str) else ""
+class KeycloakError(exchange.RequestFailed, StepFailed):
+    """A request Keycloak did not take, or did not answer. A StepFailed, so a step reports it by its
+    one sentence, which carries Keycloak's own error and never a secret."""
 
 
 class Keycloak:
@@ -43,31 +20,20 @@ class Keycloak:
     def __init__(self, base: str, realm: str, opener: Callable | None = None):
         self.base = base.rstrip("/")
         self.realm = realm
-        self.open = opener or functools.partial(
-            urllib.request.urlopen, context=ssl.create_default_context(), timeout=TIMEOUT
-        )
+        self.open = opener or exchange.opener()
         self.token: str | None = None
 
     def _call(self, method: str, path: str, body: bytes | None, headers: dict[str, str]) -> object:
-        """The JSON answer, None when it has no body; any status >= 400 is raised."""
-        req = urllib.request.Request(self.base + path, method=method, data=body, headers=headers)
-        try:
-            with self.open(req) as resp:
-                status, raw = resp.status, resp.read()
-        except urllib.error.HTTPError as e:
-            raise KeycloakError(
-                f"{method} {path}: HTTP {e.code}{_said(e.read())}", e.code
-            ) from None
-        except urllib.error.URLError as e:
-            raise KeycloakError(f"{method} {path}: transport error: {e.reason}") from None
-        except (OSError, http.client.HTTPException) as e:
-            raise KeycloakError(f"{method} {path}: transport error: {e!r}") from None
-        try:
-            return json.loads(raw) if raw else None
-        except ValueError:
-            raise KeycloakError(
-                f"{method} {path}: HTTP {status}, not a JSON answer", status
-            ) from None
+        """The JSON answer, None when it has no body; any status but a 2xx is raised."""
+        answer = exchange.send(
+            self.open, KeycloakError, f"{method} {path}", method, self.base + path, body, headers
+        )
+        if not answer.ok:
+            said = answer.said()
+            raise answer.failed(
+                said.get("error_description") or said.get("errorMessage") or said.get("error")
+            )
+        return answer.json() if answer.body else None
 
     def login(self, client_id: str, secret: str) -> None:
         """Logs in as the client by its secret: client_credentials, a service account's grant."""

@@ -13,6 +13,7 @@ import urllib.error
 from pathlib import Path
 
 import pytest
+from answers import HTML, answering
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding
 from fake_cluster import FakeCluster, externalsecret, pod_spec, snapshot, workload
@@ -510,6 +511,15 @@ class TestTheRuns:
         assert world.finished(DELETE) == f"key {world.made[CALENDAR]} was deleted already"
         assert state_of(world.bao, CALENDAR).stamps == {"key_json": "2026-10-05"}
 
+    def test_a_delete_whose_check_google_refuses_has_landed(self):
+        world = World()
+        world.google.before["delete"] = lambda key: world.google.refused.update(list=403)
+        executor = world.executor(CALENDAR)
+        assert executor.run() is Outcome.FAILED
+        assert world.failure().error == f"GET {keys_path(CALENDAR)}: HTTP 403: Refused"
+        assert world.made[CALENDAR] not in world.keys(CALENDAR)
+        assert executor.abort_blocker() == "a deleted Google service account key cannot be restored"
+
 
 def gone_once_listed(fake, email, key):
     """Google lists the account's key, then it is deleted elsewhere: the DELETE that follows the
@@ -717,18 +727,8 @@ class TestTheClient:
         assert str(e.value) == f"GET /v1/x: {error}"
 
     def test_an_answer_that_is_not_json_fails(self):
-        class Answer:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return None
-
-            def read(self):
-                return b"<html>"
-
-        with pytest.raises(GoogleError, match="^GET /v1/x: not a JSON answer$"):
-            google.Google(lambda req: Answer()).request("GET", f"{google.IAM}/x")
+        with pytest.raises(GoogleError, match="^GET /v1/x: HTTP 200, not a JSON answer$"):
+            google.Google(answering(200, HTML)).request("GET", f"{google.IAM}/x")
 
 
 class TestTheKeyFile:

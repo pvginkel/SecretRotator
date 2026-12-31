@@ -6,40 +6,22 @@ hook's secret."""
 
 import base64
 import datetime
-import functools
-import http.client
 import json
 import re
-import ssl
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable
 
+from secret_rotator import exchange
+
 ADDR = "https://api.github.com"
-TIMEOUT = 30
 VERSION = "2022-11-28"  # the X-GitHub-Api-Version the client is written against
 PAGE = 100  # deliveries per page, GitHub's maximum
 NEXT = re.compile(r'<([^>]+)>;\s*rel="next"')
 
 
-class GitHubError(Exception):
-    """A refused request (status set) or a transport failure (status None)."""
-
-    def __init__(self, message: str, status: int | None = None):
-        super().__init__(message)
-        self.status = status
-
-
-def _message(raw: bytes) -> str:
-    try:
-        doc = json.loads(raw)
-    except ValueError:
-        return ""
-    if not isinstance(doc, dict):
-        return ""
-    return doc.get("message") or ""
+class GitHubError(exchange.RequestFailed):
+    """A request GitHub did not take, or did not answer."""
 
 
 def delivered_at(delivery: dict) -> datetime.datetime:
@@ -58,9 +40,7 @@ class GitHub:
         clock: Callable[[], float] = time.monotonic,
     ):
         self.addr = addr.rstrip("/")
-        self.open = opener or functools.partial(
-            urllib.request.urlopen, context=ssl.create_default_context(), timeout=TIMEOUT
-        )
+        self.open = opener or exchange.opener()
         self.sleep = sleep
         self.clock = clock
         self.token = ""
@@ -69,8 +49,8 @@ class GitHub:
         self.token = token
 
     def call(self, method: str, path: str, body: dict | None = None) -> tuple[object, str]:
-        """The JSON answer, None when it has no body, and its Link header; any status >= 400 is
-        raised. path may be a whole URL of the API, as a Link header gives it."""
+        """The JSON answer, None when it has no body, and its Link header; any status but a 2xx
+        is raised. path may be a whole URL of the API, as a Link header gives it."""
         url = path if path.startswith(self.addr + "/") else self.addr + path
         shown = urllib.parse.urlsplit(url).path
         headers = {
@@ -82,23 +62,12 @@ class GitHub:
         if body is not None:
             headers["Content-Type"] = "application/json"
         data = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request(url, method=method, data=data, headers=headers)
-        try:
-            with self.open(req) as resp:
-                raw, link = resp.read(), resp.headers.get("Link") or ""
-        except urllib.error.HTTPError as e:
-            why = _message(e.read())
-            raise GitHubError(
-                f"{method} {shown}: HTTP {e.code}" + (f": {why}" if why else ""), e.code
-            ) from None
-        except urllib.error.URLError as e:
-            raise GitHubError(f"{method} {shown}: transport error: {e.reason}") from None
-        except (OSError, http.client.HTTPException) as e:
-            raise GitHubError(f"{method} {shown}: transport error: {e!r}") from None
-        try:
-            return (json.loads(raw) if raw else None), link
-        except ValueError:
-            raise GitHubError(f"{method} {shown}: not a JSON answer") from None
+        answer = exchange.send(
+            self.open, GitHubError, f"{method} {shown}", method, url, data, headers
+        )
+        if not answer.ok:
+            raise answer.failed(answer.said().get("message"))
+        return answer.json() if answer.body else None, answer.headers.get("Link") or ""
 
     def hook_config(self, repo: str, hook: int) -> dict:
         """The hook's config: url, content_type, insecure_ssl, and secret masked when it has one."""

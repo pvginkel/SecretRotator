@@ -7,6 +7,7 @@ import urllib.error
 from pathlib import Path
 
 import pytest
+from answers import garbled
 from fake_cluster import FakeCluster, compliant_objects, externalsecret
 from fake_keycloak import COUNTERPART, FakeKeycloak, FakeResponse
 from fake_openbao import oidc_config
@@ -456,6 +457,17 @@ class TestTheRuns:
         assert world.bao.data(PIPELINE)["client_secret"] == world.keycloak.secret(
             "homelab", "iotsupport-pipeline"
         )
+
+    def test_a_regenerate_answered_with_no_json_cannot_be_aborted(self):
+        world = World()
+        path = SECRET_PATH.format("iotsupport-pipeline")
+        world.kind = KeycloakClient(opener=garbled(world.keycloak, "POST", path))
+        executor = world.executor(PIPELINE)
+        assert executor.run() is Outcome.FAILED
+        assert world.failure().error == f"POST {path}: HTTP 200, not a JSON answer"
+        assert world.keycloak.regenerated == 1
+        with pytest.raises(AbortRefused, match="Keycloak ended the secret the leaf's client held"):
+            executor.abort()
 
     def test_the_kind_logs_in_only_as_its_counterparts(self):
         world = World()

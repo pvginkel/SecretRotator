@@ -6,23 +6,18 @@ one; a secret key never rides a URL, which RGW's access log carries, and no mess
 carries one or an answer that holds one."""
 
 import datetime
-import functools
 import hashlib
 import hmac
-import http.client
-import json
 import re
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
+from secret_rotator import exchange
 from secret_rotator.model import Context, StepFailed, wait
 from secret_rotator.vmsteps import DEV_VM
 
-TIMEOUT = 30  # seconds
 PATH = "/admin/user"
 ALGORITHM = "AWS4-HMAC-SHA256"
 # go-ceph rgw/admin's scope: RGW checks a signature in the scope the request names.
@@ -34,19 +29,13 @@ FORBIDDEN = 403  # RGW refusing a key it does not know, or a signature it does n
 CACHE_BOUND, CACHE_POLL = 60, 5  # seconds
 
 
-class RgwError(StepFailed):
-    """A request RGW refused (status set: its HTTP status, code its error code) or a transport
-    failure (status None). A StepFailed, so a step reports it by its one sentence."""
+class RgwError(exchange.RequestFailed, StepFailed):
+    """A request RGW did not take, or did not answer. A StepFailed, so a step reports it by its one
+    sentence, which carries RGW's error code."""
 
-    def __init__(self, message: str, status: int | None = None, code: str = ""):
-        super().__init__(message)
-        self.status = status
-        self.code = code
-
-    @property
-    def refused(self) -> bool:
-        """Whether RGW refused the request and changed nothing: a 4xx answer."""
-        return self.status is not None and 400 <= self.status < 500
+    @classmethod
+    def unreached(cls, message: str, reason: object) -> "RgwError":
+        return Unanswered(message)
 
 
 class Unanswered(RgwError):
@@ -137,14 +126,12 @@ def authorization(
     )
 
 
-def _code(raw: bytes) -> str:
+def _code(answer: exchange.Answer) -> str:
     """The error code of RGW's error answer, JSON or XML; empty when it names none."""
-    try:
-        doc = json.loads(raw)
-    except ValueError:
-        match = re.search(rb"<Code>([^<]*)</Code>", raw)
-        return match[1].decode(errors="replace") if match else ""
-    return str(doc.get("Code", "")) if isinstance(doc, dict) else ""
+    if said := answer.said():
+        return str(said.get("Code", ""))
+    match = re.search(rb"<Code>([^<]*)</Code>", answer.body)
+    return match[1].decode(errors="replace") if match else ""
 
 
 def utcnow() -> datetime.datetime:
@@ -163,35 +150,20 @@ class Admin:
         self.now = now  # the UTC time a request is signed at
 
     def call(self, method: str, op: str, query: Sequence[tuple[str, str]]):
-        """The JSON answer, None for an empty one; any status >= 300 raised. op names the request
+        """The JSON answer, None for an empty one; any status but a 2xx raised. op names the request
         in a message: `user`, `user?key`."""
         what = f"{method} {self.endpoint}/admin/{op}"
         host = urllib.parse.urlsplit(self.endpoint).netloc
         at = self.now()
         headers = {"Host": host, "X-Amz-Date": at.strftime("%Y%m%dT%H%M%SZ")}
         auth = authorization(method, PATH, query, headers, UNSIGNED, self.key, at)
-        req = urllib.request.Request(
-            f"{self.endpoint}{PATH}?{canonical_query(query)}",
-            method=method,
-            headers={**headers, "Authorization": auth},
+        url = f"{self.endpoint}{PATH}?{canonical_query(query)}"
+        answer = exchange.send(
+            self.open, RgwError, what, method, url, headers={**headers, "Authorization": auth}
         )
-        try:
-            with self.open(req) as resp:
-                status, raw = resp.status, resp.read()
-        except urllib.error.HTTPError as e:
-            code = _code(e.read())
-            message = f"{what}: HTTP {e.code}" + (f": {code}" if code else "")
-            raise RgwError(message, e.code, code) from None
-        except urllib.error.URLError as e:
-            raise Unanswered(f"{what}: transport error: {e.reason}") from None
-        except (OSError, http.client.HTTPException) as e:
-            raise RgwError(f"{what}: transport error: {e!r}") from None
-        if status >= 300:
-            raise RgwError(f"{what}: HTTP {status}", status)
-        try:
-            return json.loads(raw) if raw else None
-        except ValueError:
-            raise RgwError(f"{what}: HTTP {status}, not a JSON answer") from None
+        if not answer.ok:
+            raise answer.failed(_code(answer))
+        return answer.json() if answer.body else None
 
     def keys(self, uid: str) -> list[str]:
         """The access keys of the user's S3 keys."""
@@ -236,7 +208,7 @@ class Gateway:
         now: Callable[[], datetime.datetime] = utcnow,
     ):
         self.site = site
-        self.open = opener or functools.partial(urllib.request.urlopen, timeout=TIMEOUT)
+        self.open = opener or exchange.opener()
         self.sleep = sleep
         self.clock = clock
         self.now = now
@@ -314,12 +286,9 @@ class Gateway:
         failures = []
         for endpoint in self.site.endpoints:
             try:
-                with self.open(urllib.request.Request(f"{endpoint}/")):
-                    return None
-            except urllib.error.HTTPError:
+                exchange.send(self.open, RgwError, endpoint, "GET", f"{endpoint}/")
+            except RgwError as e:
+                failures.append(e.error)
+            else:
                 return None
-            except urllib.error.URLError as e:
-                failures.append(f"{endpoint}: transport error: {e.reason}")
-            except (OSError, http.client.HTTPException) as e:
-                failures.append(f"{endpoint}: transport error: {e!r}")
         return f"{self.site.cluster}'s RGW does not answer: {'; '.join(failures)}"

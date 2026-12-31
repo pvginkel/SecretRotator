@@ -2,28 +2,25 @@
 of the secret-rotator ServiceAccount (k8s/cluster-identity.yaml): srviac holds no kubeconfig. dev
 is reached through it too (devcluster)."""
 
-import functools
-import http.client
 import json
 import ssl
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable
+
+from secret_rotator import exchange
 
 # The prd apiserver's keepalived VIP. Only to a client that asks for this name does the apiserver
 # serve its step-ca leaf, which the iac image's trust store verifies; by address it serves a
 # certificate of microk8s's own CA.
 ADDR = "https://kubernetes-api.home:16443"
-TIMEOUT = 30
 
 
-class KubeError(Exception):
-    """A refused request (status set) or a transport failure (status None)."""
+class KubeError(exchange.RequestFailed):
+    """A request the apiserver did not take, or did not answer."""
 
-    def __init__(self, message: str, status: int | None = None):
-        super().__init__(message)
-        self.status = status
+    @classmethod
+    def unreached(cls, message: str, reason: object) -> "KubeError":
+        return cls(message) if isinstance(reason, ssl.SSLError) else Unanswered(message)
 
 
 class Unanswered(KubeError):
@@ -46,9 +43,7 @@ class Kube:
         self.addr = addr.rstrip("/")
         # Each request's bearer: a k8s-sa-token plan of the rotator's own token switches it.
         self.token = token
-        self.open = opener or functools.partial(
-            urllib.request.urlopen, context=ssl.create_default_context(), timeout=TIMEOUT
-        )
+        self.open = opener or exchange.opener()
         self.sleep = sleep
         self.clock = clock
 
@@ -58,28 +53,16 @@ class Kube:
 
     def send(
         self, method: str, path: str, data: bytes | None, content_type: str, accept: str
-    ) -> tuple[int, bytes]:
-        """The status and the answer as sent; a transport failure raised."""
-        req = urllib.request.Request(
-            self.addr + path,
-            method=method,
-            data=data,
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Accept": accept,
-                "Content-Type": content_type,
-            },
+    ) -> exchange.Answer:
+        """The answer, whatever its status."""
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": accept,
+            "Content-Type": content_type,
+        }
+        return exchange.send(
+            self.open, KubeError, f"{method} {path}", method, self.addr + path, data, headers
         )
-        try:
-            with self.open(req) as resp:
-                return resp.status, resp.read()
-        except urllib.error.HTTPError as e:
-            return e.code, e.read()
-        except urllib.error.URLError as e:
-            error = KubeError if isinstance(e.reason, ssl.SSLError) else Unanswered
-            raise error(f"{method} {path}: transport error: {e.reason}") from None
-        except (OSError, http.client.HTTPException) as e:
-            raise KubeError(f"{method} {path}: transport error: {e!r}") from None
 
     def call(
         self,
@@ -88,19 +71,13 @@ class Kube:
         body: dict | None = None,
         content_type: str = "application/json",
     ) -> tuple[int, dict | None]:
-        """The status and the JSON answer; a 404 is returned, any other status >= 400 raised."""
+        """The status and the JSON answer; a 404 is returned, any other status but a 2xx raised."""
         data = None if body is None else json.dumps(body).encode()
-        status, raw = self.send(method, path, data, content_type, "application/json")
-        try:
-            doc = json.loads(raw) if raw else None
-        except ValueError:
-            raise KubeError(f"{method} {path}: HTTP {status}, not a JSON answer", status) from None
-        if status >= 400 and status != 404:
-            message = " ".join(str((doc or {}).get("message", "")).split())
-            raise KubeError(
-                f"{method} {path}: HTTP {status}" + (f": {message}" if message else ""), status
-            )
-        return status, doc
+        answer = self.send(method, path, data, content_type, "application/json")
+        doc = answer.json() if answer.body else None
+        if not answer.ok and answer.status != 404:
+            raise answer.failed(" ".join(str(answer.said().get("message", "")).split()))
+        return answer.status, doc
 
     def get(self, path: str) -> dict | None:
         """The object; None when there is no such object."""
@@ -124,17 +101,10 @@ class Kube:
 
     def put_text(self, path: str, text: str, content_type: str) -> None:
         """A PUT of a text body to a service behind the API's service proxy, which answers in its
-        own format; KubeError for any status >= 400, with the answer's message: the apiserver's
+        own format; KubeError for any status but a 2xx, with the answer's message: the apiserver's
         own refusal is a JSON Status, the service's is its text."""
-        status, raw = self.send("PUT", path, text.encode(), content_type, "*/*")
-        if status < 400:
-            return
-        answer = raw.decode(errors="replace")
-        try:
-            doc = json.loads(answer)
-        except ValueError:
-            doc = None
-        if isinstance(doc, dict):
-            answer = str(doc.get("message", ""))
-        message = " ".join(answer.split())
-        raise KubeError(f"PUT {path}: HTTP {status}" + (f": {message}" if message else ""), status)
+        answer = self.send("PUT", path, text.encode(), content_type, "*/*")
+        if not answer.ok:
+            status = answer.said()
+            text = status.get("message", "") if status else answer.body.decode(errors="replace")
+            raise answer.failed(" ".join(str(text).split()))

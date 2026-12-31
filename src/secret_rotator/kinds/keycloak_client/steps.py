@@ -97,7 +97,7 @@ class Regenerate(Step):
             try:
                 secret = self.keycloak.regenerate(uuid)
             except KeycloakError as e:
-                if e.status is not None and e.status < 500:
+                if e.refused:
                     raise not_landed(e) from e
                 raise
             ctx.stage(name, secret)

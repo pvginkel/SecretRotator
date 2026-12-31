@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 import pytest
+from answers import HTML, FakeResponse, garbled
 from fake_cluster import FakeCluster, externalsecret, pod_spec, snapshot, workload
 from fake_jenkins import CREDENTIALS, PROPERTY, TOKEN, USER, FakeJenkins, security_page
 from fixtures import edit
@@ -633,6 +634,22 @@ class TestTheSteps:
         assert str(e.value) == f"{MCP}#token does not hold the token the plan minted"
         world.bao.new_version(MCP, DATA[MCP] | {"token": ctx.values[value_name("token")]})
         assert login.run(ctx) == "logged in as admin"
+
+    def test_a_login_answered_with_no_json_is_not_one_jenkins_refuses(self):
+        world = World()
+        ctx = Ctx(world.bao)
+        Mint(world.jenkins.jenkins(), f"{MCP}#token", "token").run(ctx)
+        world.bao.new_version(MCP, DATA[MCP] | {"token": ctx.values[value_name("token")]})
+        jenkins = Jenkins(opener=garbled(world.jenkins, "GET", "/whoAmI/api/json"))
+        with pytest.raises(JenkinsError) as e:
+            Login(jenkins, MCP, "token").run(ctx)
+        assert str(e.value) == "GET /whoAmI/api/json: HTTP 200, not a JSON answer"
+
+    def test_a_mint_answered_with_no_json_fails(self):
+        jenkins = Jenkins(opener=lambda req: FakeResponse(200, HTML))
+        with pytest.raises(JenkinsError) as e:
+            tokens.generate(jenkins, USER, f"{MCP}#token")
+        assert str(e.value) == f"POST {GENERATE}: HTTP 200, not a JSON answer"
 
     def test_jenkins_s_own_refusal_of_a_mint_is_its_message(self):
         fake = FakeJenkins()

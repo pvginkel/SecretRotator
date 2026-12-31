@@ -3,8 +3,9 @@ jenkins_token.mint, jenkins_token.login and jenkins_token.revoke, through Jenkin
 account rotator/jenkins names (045 D4), which owns every token they touch. No detail or error they
 report carries a token's value; a uuid names a token without being one."""
 
+from secret_rotator.exchange import refused
 from secret_rotator.jenkins import Jenkins, JenkinsError
-from secret_rotator.jenkinssteps import connect, refused
+from secret_rotator.jenkinssteps import connect
 from secret_rotator.kinds.jenkins_token import tokens
 from secret_rotator.model import Context, Step, StepFailed, not_landed, value_name
 
@@ -79,7 +80,7 @@ class Login(Step):
         try:
             taken = tokens.who(proof)
         except JenkinsError as e:
-            if e.status is None:
+            if e.status is None or e.status < 400:
                 raise
             raise StepFailed(
                 f"Jenkins refuses the login as {user} with the new token: {e}"

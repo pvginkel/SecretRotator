@@ -3,12 +3,11 @@ KubeCoder catalog holds, at the apiserver and CA its kubeconfig names, the rotat
 identity of its own there. dev is off by default: a step on it is on its VM (Step.vms), which the
 plan starts when it is off (vmsteps)."""
 
-import functools
 import ssl
-import urllib.request
 from collections.abc import Callable
 
-from secret_rotator.kube import TIMEOUT, Kube, KubeError, Unanswered
+from secret_rotator import exchange
+from secret_rotator.kube import Kube, KubeError, Unanswered
 from secret_rotator.kubeconfig import access
 from secret_rotator.model import StepFailed
 from secret_rotator.openbao import OpenBao
@@ -33,9 +32,7 @@ def held(bao: OpenBao, leaf: str, key: str) -> str:
 
 def connect(token: str, server: str, ca: str) -> Kube:
     """A client of the apiserver at server, whose certificate the CA (PEM) signs."""
-    context = ssl.create_default_context(cadata=ca)
-    opener = functools.partial(urllib.request.urlopen, context=context, timeout=TIMEOUT)
-    return Kube(token, server, opener)
+    return Kube(token, server, exchange.opener(ssl.create_default_context(cadata=ca)))
 
 
 class Dev:

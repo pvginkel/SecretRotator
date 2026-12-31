@@ -3,29 +3,20 @@ API token from rotator/jenkins (ruling D4). Requests authenticated by an API tok
 crumb."""
 
 import base64
-import functools
-import http.client
-import json
 import re
-import ssl
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Mapping
 from email.message import Message
 
+from secret_rotator import exchange
+
 ADDR = "https://jenkins.webathome.org"
-TIMEOUT = 30
 QUEUE_ITEM = re.compile(r"/queue/item/(\d+)/?$")
 
 
-class JenkinsError(Exception):
-    """A refused request (status set) or a transport failure (status None)."""
-
-    def __init__(self, message: str, status: int | None = None):
-        super().__init__(message)
-        self.status = status
+class JenkinsError(exchange.RequestFailed):
+    """A request Jenkins did not take, or did not answer."""
 
 
 def job_path(job: str) -> str:
@@ -53,9 +44,7 @@ class Jenkins:
         clock: Callable[[], float] = time.monotonic,
     ):
         self.addr = addr.rstrip("/")
-        self.open = opener or functools.partial(
-            urllib.request.urlopen, context=ssl.create_default_context(), timeout=TIMEOUT
-        )
+        self.open = opener or exchange.opener()
         self.sleep = sleep
         self.clock = clock
         self.auth = ""
@@ -66,28 +55,29 @@ class Jenkins:
     def call(
         self, method: str, path: str, body: bytes | None = None, content_type: str = ""
     ) -> tuple[int, Message, bytes]:
-        """The status, headers and body of the answer; any status >= 400 is raised."""
+        """The status, headers and body of the answer; any status but a 2xx is raised."""
+        answer = self._send(method, path, body, content_type)
+        return answer.status, answer.headers, answer.body
+
+    def _send(
+        self, method: str, path: str, body: bytes | None, content_type: str
+    ) -> exchange.Answer:
         headers = {"Authorization": self.auth}
         if content_type:
             headers["Content-Type"] = content_type
-        req = urllib.request.Request(self.addr + path, method=method, data=body, headers=headers)
-        try:
-            with self.open(req) as resp:
-                status, head, raw = resp.status, resp.headers, resp.read()
-        except urllib.error.HTTPError as e:
-            raise JenkinsError(f"{method} {path}: HTTP {e.code}", e.code) from None
-        except urllib.error.URLError as e:
-            raise JenkinsError(f"{method} {path}: transport error: {e.reason}") from None
-        except (OSError, http.client.HTTPException) as e:
-            raise JenkinsError(f"{method} {path}: transport error: {e!r}") from None
-        return status, head, raw
+        answer = exchange.send(
+            self.open, JenkinsError, f"{method} {path}", method, self.addr + path, body, headers
+        )
+        if not answer.ok:
+            raise answer.failed()
+        return answer
 
     def json(self, path: str) -> dict:
-        _, _, raw = self.call("GET", path)
-        try:
-            return json.loads(raw)
-        except ValueError:
-            raise JenkinsError(f"GET {path}: not a JSON answer") from None
+        return self._send("GET", path, None, "").json()
+
+    def post(self, path: str, body: bytes, content_type: str) -> dict:
+        """The JSON answer to a POST."""
+        return self._send("POST", path, body, content_type).json()
 
     def trigger(self, job: str, params: Mapping[str, str]) -> int:
         """Queues a build of the job with its parameters; the queue item's number."""

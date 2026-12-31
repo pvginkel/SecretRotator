@@ -7,6 +7,7 @@ detail or error they report carries a token's value."""
 
 from collections.abc import Callable
 
+from secret_rotator.exchange import refused
 from secret_rotator.kinds.youtrack_token import hub
 from secret_rotator.model import Context, Step, StepFailed, not_landed, value_name
 from secret_rotator.youtrack import YouTrack, YouTrackError
@@ -17,11 +18,6 @@ OWNER = "youtrack-token:owner"
 LOGIN = "youtrack-token:login"
 OLD = "youtrack-token:old"
 NEW = "youtrack-token:new"
-
-
-def refused(e: Exception) -> bool:
-    """A request Hub answered with a refusal (4xx), which changed nothing."""
-    return isinstance(e, YouTrackError) and e.status is not None and e.status < 500
 
 
 def admin(ctx: Context, opener: Callable | None) -> YouTrack:
@@ -115,7 +111,7 @@ class Mint(Step):
             try:
                 new, value = hub.mint(client, owner.id, self.name, old.scope)
             except YouTrackError as e:
-                if refused(e):
+                if e.refused:
                     raise not_landed(e) from e
                 raise
             ctx.stage(NEW, new)

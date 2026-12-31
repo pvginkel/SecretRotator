@@ -2,22 +2,23 @@
 Bot API, with the bot's token from rotator/telegram. Plain text, no parse mode, so nothing a path
 or an error holds needs escaping. The token is part of every request's URL: no error names it."""
 
-import functools
-import http.client
 import json
-import ssl
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Iterable
 
+from secret_rotator import exchange
+
 ADDR = "https://api.telegram.org"
-TIMEOUT = 30
 TOKEN = ("rotator/telegram", "token")  # the leaf and key of the bot's token
 LIMIT = 4096  # the characters one message holds
 
 
-class TelegramError(Exception):
-    pass
+class TelegramError(exchange.RequestFailed):
+    """A message Telegram did not take, or did not answer."""
+
+    @classmethod
+    def lost(cls, what: str, e: Exception) -> "TelegramError":
+        """By the type of e alone, whose words may hold the URL."""
+        return cls(f"{what}: transport error: {type(e).__name__}")
 
 
 def chunks(text: str) -> list[str]:
@@ -43,9 +44,7 @@ class Telegram:
     def __init__(self, token: str, chat_id: int, opener: Callable | None = None):
         self.token = token
         self.chat_id = chat_id
-        self.open = opener or functools.partial(
-            urllib.request.urlopen, context=ssl.create_default_context(), timeout=TIMEOUT
-        )
+        self.open = opener or exchange.opener()
 
     def send(self, text: str) -> None:
         for chunk in chunks(text):
@@ -53,27 +52,17 @@ class Telegram:
 
     def _post(self, text: str) -> None:
         body = {"chat_id": self.chat_id, "text": text, "disable_web_page_preview": True}
-        req = urllib.request.Request(
+        answer = exchange.send(
+            self.open,
+            TelegramError,
+            "sendMessage",
+            "POST",
             f"{ADDR}/bot{self.token}/sendMessage",
-            method="POST",
-            data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"},
+            json.dumps(body).encode(),
+            {"Content-Type": "application/json"},
         )
-        try:
-            with self.open(req) as resp:
-                resp.read()
-        except urllib.error.HTTPError as e:
-            try:
-                why = json.loads(e.read()).get("description", "")
-            except ValueError:
-                why = ""
-            raise TelegramError(
-                f"sendMessage: HTTP {e.code}" + (f": {why}" if why else "")
-            ) from None
-        except urllib.error.URLError as e:
-            raise TelegramError(f"sendMessage: transport error: {e.reason}") from None
-        except (OSError, http.client.HTTPException) as e:
-            raise TelegramError(f"sendMessage: transport error: {type(e).__name__}") from None
+        if not answer.ok:
+            raise answer.failed(answer.said().get("description"))
 
 
 def failed(plan: str, keys: Iterable[str], step: str, error: str, *, rollback: bool = False) -> str:

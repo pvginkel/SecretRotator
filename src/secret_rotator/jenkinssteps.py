@@ -6,7 +6,8 @@ report carries a value."""
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
 
-from secret_rotator.jenkins import Jenkins, JenkinsError, job_path
+from secret_rotator.exchange import refused
+from secret_rotator.jenkins import Jenkins, job_path
 from secret_rotator.model import Context, Step, StepFailed, not_landed, wait
 
 CREDENTIALS = "rotator/jenkins"  # keys user and token
@@ -101,12 +102,6 @@ def with_secret(xml: str, value: str, credential: str) -> str:
 
 def _canonical(xml: str) -> str:
     return ET.canonicalize(xml, strip_text=True)
-
-
-def refused(e: Exception) -> bool:
-    """Whether Jenkins refused the request: a 4xx answer. Neither a 5xx answer nor a transport
-    error says whether the request was carried out."""
-    return isinstance(e, JenkinsError) and e.status is not None and e.status < 500
 
 
 class JenkinsCredential(Step):

@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from answers import garbled
 from fake_cluster import (
     ADDR,
     ROTATOR,
@@ -630,6 +631,16 @@ class TestTheRuns:
         assert executor.abort() is Outcome.CANCELLED
         assert world.tokens_of(RW) == [RW_SECRET]
 
+    def test_a_create_answered_with_no_json_is_undone(self):
+        world = World()
+        world.running.kube.open = garbled(world.cluster, "POST", SECRETS)
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        assert world.failure().error == f"POST {SECRETS}: HTTP 200, not a JSON answer"
+        assert len(world.tokens_of(RW)) == 2
+        assert executor.abort() is Outcome.ROLLED_BACK
+        assert world.tokens_of(RW) == [RW_SECRET]
+
     def test_a_token_never_filled_fails_the_mint_and_abort_deletes_the_successor(self):
         world = World()
         world.cluster.token_controller = False
@@ -711,6 +722,18 @@ class TestTheRuns:
         del world.cluster.broken["DELETE", path]
         assert world.run() is Outcome.DONE
         assert RW_SECRET not in world.tokens_of(RW) and len(world.tokens_of(RW)) == 1
+
+    def test_a_delete_answered_with_no_json_cannot_be_aborted_and_a_retry_finishes(self):
+        world = World()
+        path = f"{SECRETS}/{RW_SECRET}"
+        world.running.kube.open = garbled(world.cluster, "DELETE", path)
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        assert world.failure().error == f"DELETE {path}: HTTP 200, not a JSON answer"
+        assert RW_SECRET not in world.tokens_of(RW)
+        with pytest.raises(AbortRefused, match=NO_UNDO):
+            executor.abort()
+        assert world.run() is Outcome.DONE
 
 
 class Nights:
