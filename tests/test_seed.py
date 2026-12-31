@@ -200,6 +200,7 @@ ON_HOLD = {
     ("eso/prd/pilot/projects-token", "token", "random"),
     ("eso/prd/pilot/prd/kubecoder", "token", "kubecoder-client"),
     ("eso/prd/pilot/prd/sync", "token", "random"),
+    ("eso/prd/pilot/prd/vapid", "private_key", "external"),
     ("eso/prd/youtrack/prd/webhook-token", "token", "random"),
     (CATALOG, "pilot-prd-db-readonly-password", "external"),
     ("eso/prd/pilot/dev/kubecoder", "token", "external"),
@@ -521,7 +522,7 @@ def test_the_bags_vault_passphrase_is_the_bootstrap_tier_external_and_activates_
 def test_the_keys_rotated_outside_the_tool_are_external_at_365_days(entries):
     # design R82, R161; and the keys of 2026-12-31, each renewed where it is made: in Keycloak, in
     # KubeCoder's controller on dev, or by a Terraform whose Secret the catalog holds a copy of.
-    held = {(CATALOG, "pilot-prd-db-readonly-password"), ("eso/prd/pilot/dev/kubecoder", "token")}
+    held = {(leaf, key) for leaf, key, kind in ON_HOLD if kind == "external"}
     want = held | {
         (CATALOG, "3dhouse-prd-db-readonly-password"),
         (CATALOG, "iotsupport-agent-client-secret"),
@@ -531,7 +532,6 @@ def test_the_keys_rotated_outside_the_tool_are_external_at_365_days(entries):
         (CATALOG, "ansible-vault-password"),
         ("eso/prd/homeapps/extension-signing", "private-key"),
         ("eso/prd/pilot/dev/vapid", "private_key"),
-        ("eso/prd/pilot/prd/vapid", "private_key"),
         ("shared/wifi-iot", "password"),
         ("iac/tf-backend", "age_secret_key"),
         ("eso/prd/storage/prd/s3-mirror", "password"),

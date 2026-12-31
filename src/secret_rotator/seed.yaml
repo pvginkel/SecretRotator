@@ -713,13 +713,13 @@ eso/prd/pilot/prd/sync:
 
 eso/prd/pilot/prd/vapid:
   kind: external
-  interval: 365d
+  interval: never
   activate: none
-  notes: "Pilot's web-push (VAPID) private key on production, P-256 as PKCS#8 PEM (PilotApp slice
-    038). A new key ends every browser's push subscription; each turns Notify me on this device on
-    again. To rotate: openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8
-    -nocrypt | bao kv put -mount=kv eso/prd/pilot/prd/vapid private_key=-, then force-sync its
-    ExternalSecret and restart deployment/pilot in pilot-prd."
+  notes: "On hold: production Pilot's web-push (VAPID) private key. A rotation restarts
+    production's Pilot, which is held until PilotDeploy's main has no heldDown: true in
+    config/prd/values.yaml any more. Then 365d. A new key ends every browser's push subscription. To
+    rotate: the procedure of eso/prd/pilot/dev/vapid's notes, with this leaf and deployment/pilot in
+    pilot-prd."
 
 eso/prd/pilot/prd/youtrack-webhook-token:
   kind: copy:eso/prd/youtrack/prd/webhook-token#token
@@ -730,7 +730,9 @@ eso/prd/pilot/projects-token:
   interval: never
   activate: auto
   notes: "On hold: a rotation restarts production's Pilot, which is held until PilotDeploy's main
-    has no heldDown: true in config/prd/values.yaml any more. Then 14d again."
+    has no heldDown: true in config/prd/values.yaml any more. It restarts deployment/pilot in
+    pilot-dev too, which is in use day and night: until a time is set at which pilot-dev is quiet as
+    well. Then 14d again."
 
 eso/prd/postgres-pas/pgadmin-admin:
   kind: cnpg-role
