@@ -616,7 +616,8 @@ eso/prd/notifications/prd/ntfy-auth:
         into it before pasting it here (Ansible docs/runbooks/notifications.md#seeding-both-leaves).
         The phone then logs in again."
 
-# The keys without a kind of their own are the four registrations' bearer tokens.
+# The keys without a kind of their own are the registrations' bearer tokens, but for those a person
+# pastes into the sender.
 eso/prd/notifications/prd/registrations:
   kind: random
   interval: 14d
