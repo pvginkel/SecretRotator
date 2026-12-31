@@ -91,7 +91,9 @@ def parser() -> argparse.ArgumentParser:
         description="Lists, per leaf, the metadata keys it adds, changes and removes to make the "
         "leaf's custom metadata exactly the seed's entries, and an automatic leaf's max_versions "
         "it sets to 20; --apply writes them by metadata patch, never put, and creates the marker "
-        "leaves the seed declares.",
+        "leaves the seed declares. Both also list every key that takes its leaf's default kind "
+        "without an entry of its own under the seed's keys:, where the leaf holds other keys and "
+        "the default takes any key: random, manual, external, a copy or none.",
     )
     annotate.add_argument("--seed", type=Path, help="the seed (default: the packaged one)")
     annotate.add_argument("--apply", action="store_true", help="write what the dry run lists")

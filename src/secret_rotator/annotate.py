@@ -5,7 +5,7 @@ and the marker leaves it declares (design §3.4, §5, catalog § rotator/)."""
 
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -186,6 +186,12 @@ def load_seed(path: Path) -> Seed:
     return seed
 
 
+def takes_any_key(default: str) -> bool:
+    """Whether a leaf default of the kind falls to every key without a kind of its own: random,
+    manual, external, a copy or none."""
+    return default == NONE or copy_target(default) is not None or KINDS[default].owns == ALL
+
+
 def expand(leaf: SeedLeaf, keys: Iterable[str]) -> dict[str, dict]:
     """Each data key's entry (design §5): the kind its own fields name, else the default's where
     that kind may rotate the key — a kind that rotates one key of a leaf only the single key
@@ -201,7 +207,7 @@ def expand(leaf: SeedLeaf, keys: Iterable[str]) -> dict[str, dict]:
             kinds[key] = named[key]
         elif default is None:
             continue
-        elif default == NONE or copy_target(default) or KINDS[default].owns == ALL:
+        elif takes_any_key(default):
             kinds[key] = default
         elif KINDS[default].owns == ONE:
             unnamed.append(key)
@@ -212,6 +218,15 @@ def expand(leaf: SeedLeaf, keys: Iterable[str]) -> dict[str, dict]:
     if len(unnamed) == 1 and default not in named.values():
         kinds[unnamed[0]] = default
     return {key: _entry(leaf, kind, leaf.keys.get(key, {})) for key, kind in kinds.items()}
+
+
+def defaulted(leaf: SeedLeaf, keys: Collection[str]) -> list[str]:
+    """The keys without fields of their own whose kind is a default that takes any key, on a leaf
+    of several keys: each may be a key added to the leaf whose own entry the seed forgot."""
+    default = leaf.default.get("kind")
+    if default is None or len(keys) < 2 or not takes_any_key(default):
+        return []
+    return sorted(set(keys) - leaf.keys.keys())
 
 
 def automatic(entries: Mapping[str, dict]) -> bool:
@@ -261,6 +276,7 @@ class Plan:
     absent: list[str] = field(default_factory=list)
     unreadable: list[str] = field(default_factory=list)  # leaves whose keys cannot be read
     unnamed: list[str] = field(default_factory=list)  # leaf#key no kind of the seed falls to
+    defaulted: dict[str, str] = field(default_factory=dict)  # leaf#key -> the default it takes
     unheld: list[str] = field(default_factory=list)  # leaf#key the seed names, the leaf lacks
     uncovered: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -285,6 +301,8 @@ def make_plan(bao: OpenBao, seed: Seed) -> Plan:
             continue
         entries = expand(seed.leaves[leaf], keys)
         plan.unnamed += [f"{leaf}#{key}" for key in sorted(keys - entries.keys())]
+        for key in defaulted(seed.leaves[leaf], keys):
+            plan.defaulted[f"{leaf}#{key}"] = entries[key]["kind"]
         plan.unheld += [f"{leaf}#{key}" for key in sorted(seed.leaves[leaf].keys.keys() - keys)]
         patch = changes(entries, held.custom)
         versions = held.max_versions
@@ -323,6 +341,8 @@ def report(out: Callable[[str], None], plan: Plan, apply: bool) -> None:
         out(f"its keys cannot be read (current version deleted or destroyed), skipped: {leaf}")
     for key in plan.unnamed:
         out(f"no kind in the seed, no entry: {key}")
+    for key, kind in plan.defaulted.items():
+        out(f"takes the leaf's default {kind}: {key}")
     for key in plan.unheld:
         out(f"named in the seed, not held by the leaf: {key}")
     for leaf in plan.uncovered:

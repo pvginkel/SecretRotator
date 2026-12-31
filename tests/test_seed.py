@@ -352,6 +352,25 @@ def test_the_seed_covers_exactly_the_stores_leaves_and_keys(seed, store, entries
         assert set(held.keys) <= set(store[leaf]), leaf
 
 
+def test_the_keys_that_take_a_default_a_key_added_to_their_leaf_would_take_too(seed, store):
+    # A key that joins this list needs an entry of its own under its leaf's `keys:`.
+    assert {
+        leaf: keys
+        for leaf in seed.leaves
+        if (keys := ann.defaulted(seed.leaves[leaf], store[leaf]))
+    } == {
+        REGISTRATIONS: [
+            "alertmanager-token",
+            "jenkins-token",
+            "kerstdiner-token",
+            "kubecoder-dev-token",
+            "kubecoder-token",
+        ],
+        "eso/prd/jenkins-mcp/prd/config": ["bearer-token"],
+        "eso/prd/trello-mcp/prd/trello": ["bearer-token"],
+    }
+
+
 def test_every_entry_fits_the_metadata_s_512_bytes(entries):
     for leaf, by_key in entries.items():
         for key, fields in by_key.items():

@@ -1,8 +1,8 @@
 """annotate: the seed's compact form expanded into one rotation_<key> entry per data key, and a
 leaf's custom metadata made exactly those entries, every other key removed and listed by leaf;
 max_versions 20 on automatic leaves; written with PATCH kv/metadata only, idempotent, stopped by a
-refusal; a live entry's expires_at kept; the marker leaves it declares created under rotator/; what
-a seed may hold."""
+refusal; a live entry's expires_at kept; the keys a leaf's default took listed; the marker leaves it
+declares created under rotator/; what a seed may hold."""
 
 import json
 import tempfile
@@ -407,6 +407,79 @@ class TestExpiry:
         assert ann.changes(seed, broken) == {
             "rotation_token": dump_entry({"kind": "random", "activate": "auto"})
         }
+
+
+class TestDefaulted:
+    """annotate lists each key that takes its leaf's default kind without an entry of its own under
+    the seed's keys:, where the leaf holds other keys and the default takes any key."""
+
+    LEAF = "eso/prd/hub/prd/registrations"
+
+    def listed(self, run, default, keys, own=None, *extra):
+        """What annotate lists of a leaf holding the keys, under a seed of the leaf alone."""
+        seed = {self.LEAF: {**default, **({ann.KEYS: own} if own else {})}}
+        run.write_seed(seed)
+        held = run.bao.leaves.setdefault(self.LEAF, {"meta": {}})
+        held["data"] = {key: f"SECRET-{key}" for key in keys}
+        assert run.apply(*extra) == 0, run.text
+        return [line for line in run.lines if line.startswith("takes the leaf's default")]
+
+    @pytest.mark.parametrize(
+        "kind", ["random", "manual", "external", "copy:eso/prd/app/prd/token#token", "none"]
+    )
+    def test_each_key_a_default_that_takes_any_key_took_is_on_a_line_of_its_own(self, run, kind):
+        default = {"kind": kind} if kind == "none" else {"kind": kind, "activate": "none"}
+        assert self.listed(run, default, ["b-token", "a-token"]) == [
+            f"takes the leaf's default {kind}: {self.LEAF}#a-token",
+            f"takes the leaf's default {kind}: {self.LEAF}#b-token",
+        ]
+
+    def test_the_apply_lists_them_too_and_so_does_each_run_once_their_entries_are_live(self, run):
+        leaf = ({"kind": "random", "activate": "none"}, ["a", "b"], {"b": {"kind": "none"}})
+        want = [f"takes the leaf's default random: {self.LEAF}#a"]
+        assert self.listed(run, *leaf, "--apply") == want
+        assert sorted(run.bao.meta(self.LEAF)) == ["rotation_a", "rotation_b"]
+        before = len(run.bao.writes())
+        assert self.listed(run, *leaf) == want
+        assert self.listed(run, *leaf, "--apply") == want
+        assert len(run.bao.writes()) == before
+
+    def test_the_only_key_of_a_leaf_is_listed_once_a_second_joins_it(self, run):
+        default = {"kind": "random", "activate": "none"}
+        assert self.listed(run, default, ["a"]) == []
+        assert self.listed(run, default, ["a", "b"]) == [
+            f"takes the leaf's default random: {self.LEAF}#a",
+            f"takes the leaf's default random: {self.LEAF}#b",
+        ]
+
+    def test_a_key_the_seed_names_but_the_leaf_lacks_is_no_other_key(self, run):
+        default = {"kind": "random", "activate": "none"}
+        assert self.listed(run, default, ["a"], {"gone": {"kind": "none"}}) == []
+
+    def test_a_key_with_an_entry_of_its_own_is_not_listed_even_where_that_names_no_kind(self, run):
+        own = {"a": {"kind": "manual"}, "b": {"notes": "n"}}
+        assert self.listed(run, {"kind": "random", "activate": "none"}, ["a", "b", "c"], own) == [
+            f"takes the leaf's default random: {self.LEAF}#c"
+        ]
+
+    @pytest.mark.parametrize(
+        ("kind", "keys", "own", "unnamed"),
+        [
+            ("cephx", ["id", "key"], {"id": {"kind": "none"}}, []),
+            ("cephx", ["id", "key"], {}, ["id", "key"]),
+            ("keycloak-client", ["client_id", "client_secret", "url"], {}, ["url"]),
+        ],
+    )
+    def test_a_default_bound_to_one_key_or_to_named_keys_lists_none(
+        self, run, kind, keys, own, unnamed
+    ):
+        assert self.listed(run, {"kind": kind, "activate": "none"}, keys, own) == []
+        assert [line for line in run.lines if line.startswith("no kind in the seed")] == [
+            f"no kind in the seed, no entry: {self.LEAF}#{key}" for key in unnamed
+        ]
+
+    def test_a_leaf_without_a_default_kind_lists_none(self, run):
+        assert self.listed(run, {"interval": "14d"}, ["a", "b"], {"a": {"kind": "none"}}) == []
 
 
 class TestMaxVersions:
