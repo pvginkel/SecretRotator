@@ -986,11 +986,11 @@ shared/wifi-iot:
   kind: external
   interval: 365d
   activate: none
-  notes: "IoT Wi-Fi (SSID Thing-Fish), flashed into every device by IoTSupport. Add the new password
-    on the router beside the old; write it to this key, where IoTSupport picks it up; let
-    IoTSupport's device key rotation deliver it; check every device is on the new one; remove the
-    old from the router. Re-provision by hand a device offline throughout. Two router passwords at
-    once: unverified."
+  notes: "IoT Wi-Fi (SSID Thing-Fish IoT), flashed into every device by IoTSupport. The router
+    comes first, with a second network beside the old: a device never falls back. Write the
+    password to this key, set iotsupport.wifiSSID in IotDeploy, whose roll loads both; rotate one
+    device in IoTSupport, then the fleet; check each DHCP lease. Re-provision by hand a device
+    offline throughout. Then remove the old from the router."
 
 # --- rotator: the rotator's own leaves; the rotator and iac-impl read them at every run ---------
 
