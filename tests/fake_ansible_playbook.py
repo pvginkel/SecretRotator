@@ -49,7 +49,8 @@ def rotate(values):
     """rotate-ansible-key.yml with these extra vars on the estate estate.json holds: login, the
     controller's key file; authorized, each host's authorized_keys lines for ansible; refuse, the
     hosts that refuse the proof's login; fail, per state, the hosts whose run of it fails and
-    changes nothing; unreachable, the hosts no run reaches. A host reached over SSH takes the
+    changes nothing; unreachable, per state, the hosts no run of it reaches; echo, whether a run
+    prints its extra vars, in a task's name and in a failure. A host reached over SSH takes the
     controller's login only with the key the login file holds authorised; one with
     key_rotation_vm_<host> is a VM reached through its PVE node's guest agent, and left alone when
     that is absent. A present run's proof fails on every host when its private half is not the
@@ -64,6 +65,9 @@ def rotate(values):
     run = {"state": state, "public": public, "private": private, "vms": vms, "login": login}
     with Path("runs.jsonl").open("a") as f:
         f.write(json.dumps(run) + "\n")
+    if estate.get("echo"):
+        print(f"TASK [Set {public} where {vms}] ********************************************")
+        print(f"fatal: [localhost]: FAILED! => {public} where {vms} proven with {private}")
     proved = private is not None and key_of(public_line(private, "")) == key_of(public)
     controller = key_of(public_line(login, ""))
     counts = {}
@@ -72,7 +76,7 @@ def rotate(values):
             counts[host] = {"ok": 1, "skipped": 1}
             continue
         reached = host in vms or controller in map(key_of, keys)
-        if host in estate.get("unreachable", ()) or not reached:
+        if host in estate.get("unreachable", {}).get(state, ()) or not reached:
             counts[host] = {"unreachable": 1}
             continue
         if host in estate.get("fail", {}).get(state, ()):
@@ -96,10 +100,10 @@ def rotate(values):
             f"unreachable={n.get('unreachable', 0)}    failed={n.get('failed', 0)}    "
             f"skipped={n.get('skipped', 0)}    rescued=0    ignored=0   "
         )
+    if any(n.get("unreachable") for n in counts.values()):
+        sys.exit(4)  # also when another host failed
     if any(n.get("failed") for n in counts.values()):
         sys.exit(2)
-    if any(n.get("unreachable") for n in counts.values()):
-        sys.exit(4)
 
 
 def main():
@@ -142,15 +146,24 @@ def main():
     elif scenario == "unreachable":
         recap(srvvault3="unreachable")
         sys.exit(4)
+    elif scenario == "unreachable+exit1":
+        recap(srvvault3="unreachable")
+        sys.exit(1)
+    elif scenario == "failed+unreachable":
+        recap(srvvault2="failed", srvvault3="unreachable")
+        sys.exit(4)
     elif scenario == "echo":
         secret = values["openbao_backup_secret_id"]
+        where = values.get("where")
         print(f'fatal: [srvvault1]: FAILED! => {{"msg": "refused {secret} for {secret}"}}')
+        print(f"on {where}")
         recap(srvvault1="failed")
         sys.exit(2)
     elif scenario == "named":
         # A task named with the staged var: Ansible renders it in the banner.
         secret = values["openbao_backup_secret_id"]
-        print(f"TASK [openbao : Write {secret}] *******************************************")
+        where = values.get("where")
+        print(f"TASK [openbao : Write {secret} on {where}] **********************************")
         recap()
     elif scenario == "norecap":
         print("ERROR! the playbook: playbooks/x.yml could not be found", file=sys.stderr)

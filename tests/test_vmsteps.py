@@ -10,7 +10,8 @@ run and fails an attended one; PVE refusing the start fails the plan before anyt
 shutdown fails nothing; a dry run starts nothing. A VM that could not be shut down has a record in
 the run state, whatever the outcome, by which the next plan with a step on it shuts it down, unless
 it is down or somebody else has started it again; a VM PVE lists without its name, as one on an
-offline node, is not absent."""
+offline node, is not absent; an undo that skips what does not answer runs without a VM that does not
+come up, staged as absent."""
 
 import dataclasses
 import datetime
@@ -585,6 +586,89 @@ class TestAStepOnTwoVms:
         assert world.executor(world.plan(where)).run(unattended=True) is Outcome.DONE
         assert where.seen == [("run", (ABSENT, "pve/919"), ("running",))]
         assert world.commands() == []
+
+
+class Skipping(Where):
+    """A Where step whose undo skips a host that does not answer; told: the VMs its undo was told
+    did not come up, per undo."""
+
+    def __init__(self, id, world, guests=(DEV_VM,), **kwargs):
+        super().__init__(id, world, guests, **kwargs)
+        self.told = []
+
+    def undo_skips(self, ctx):
+        return True
+
+    def undo(self, ctx):
+        self.told.append(dict(ctx.down))
+        return super().undo(ctx)
+
+
+class TestAnUndoThatSkipsWhatDoesNotAnswer:
+    def failed(self, world, *steps):
+        """The executor of a plan of these steps that failed at a last one, its VMs shut down."""
+        executor = world.executor(world.plan(*steps, Tool("z", world.journal, fail=1)))
+        assert executor.run() is Outcome.FAILED
+        assert world.vm.status == "stopped"
+        return executor
+
+    def test_it_runs_without_a_vm_that_does_not_come_up_told_why(self):
+        world = World()
+        world.fake.vms.append(FakeVm(SCRATCH, 990, "pve1"))
+        step = Skipping("s", world, (DEV_VM, SCRATCH))
+        executor = self.failed(world, step)
+        world.vm.agent = None
+        assert executor.abort() is Outcome.ROLLED_BACK
+        assert step.seen[-1] == ("undo", (ABSENT, "pve1/990"), ("running", "running"))
+        assert step.told == [{DEV_VM: f"{DEV_VM} did not answer within 15 min: {NO_AGENT}"}]
+        assert [vm.status for vm in world.fake.vms] == ["stopped"] * 2
+
+    def test_one_that_comes_up_is_not_left_out(self):
+        world = World()
+        step = Skipping("s", world)
+        assert self.failed(world, step).abort() is Outcome.ROLLED_BACK
+        assert step.seen[-1] == ("undo", ("pve/919",), ("running",)) and step.told == [{}]
+
+    def test_any_other_undo_fails_at_the_vm_also_after_one_that_ran_without_it(self):
+        world = World()
+        strict, skipping = Where("strict", world), Skipping("skipping", world)
+        executor = self.failed(world, strict, skipping)
+        world.fake.refused = {"start"}
+        assert executor.abort() is Outcome.ROLLBACK_FAILED
+        assert [action for action, *_ in skipping.seen] == ["run", "undo"]
+        assert [action for action, *_ in strict.seen] == ["run"]
+        failed = world.recorder.failures()[-1]
+        assert (failed.step, failed.error) == (
+            strict,
+            "qm start 919 on pve exited 255: start failed: refused",
+        )
+        world.fake.refused = set()
+        assert executor.run() is Outcome.ROLLED_BACK  # the rollback goes on once the VM comes up
+        assert strict.seen[-1] == ("undo", ("pve/919",), ("running",))
+
+    def test_the_step_s_run_never_goes_without_the_vm(self):
+        world = World()
+        step = Skipping("s", world)
+        plan = world.plan(step)
+        put_flight(world.bao, "random", LEAF, ["token"], "s")
+        world.fake.refused = {"start"}
+        assert world.executor(plan).run() is Outcome.FAILED
+        assert step.seen == []
+
+    def test_a_staging_leaf_it_cannot_write_fails_it_with_the_vm_up_or_not(self):
+        world = World()
+        step = Skipping("s", world)
+        executor = self.failed(world, step)
+        run = world.fake.run
+
+        def refusing(host, remote, stdin):
+            world.bao.refuse["POST", f"kv/data/{STAGING}"] = 403
+            return run(host, remote, stdin)
+
+        world.fake.run = refusing
+        assert executor.abort() is Outcome.ROLLBACK_FAILED
+        assert world.recorder.failures()[-1].error.startswith(f"POST kv/data/{STAGING}: HTTP 403")
+        assert step.told == []
 
 
 class Key:

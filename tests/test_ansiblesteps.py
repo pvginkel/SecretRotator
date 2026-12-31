@@ -1,7 +1,9 @@
 """ansible.run (design §4.2): a playbook run from the Ansible checkout with the container's
 environment, its extra vars in a private file and never on its command line, verified by a PLAY
-RECAP with at least one host and none failed or unreachable; its undo a counter-run where there is
-one. ansible-playbook is played by fake_ansible_playbook.py."""
+RECAP with at least one host and none failed or unreachable; a staged value redacted unless the
+Playbook says it is no secret; its undo a counter-run where there is one, which skips and names a
+host that does not answer while the plan says so. ansible-playbook is played by
+fake_ansible_playbook.py."""
 
 import json
 import os
@@ -27,8 +29,9 @@ DELIVER = Playbook(
 
 
 class Ctx:
-    def __init__(self, staged=None):
+    def __init__(self, staged=None, down=None):
         self.values = {"value:secret_id": SECRET} if staged is None else dict(staged)
+        self.down = down or {}
         self.progressed = []
 
     def progress(self, detail):
@@ -170,8 +173,21 @@ class TestTheRun:
     def test_a_task_line_has_every_staged_value_redacted(self, tmp_path):
         ctx = Ctx()
         step(tmp_path, "named").run(ctx)
-        assert ctx.progressed[-1] == "openbao : Write <redacted>"
+        assert ctx.progressed[-1] == "openbao : Write <redacted> on None"
         assert not any(SECRET in detail for detail in ctx.progressed)
+
+    def test_a_staged_value_the_playbook_says_is_plain_reads_as_it_is(self, tmp_path):
+        staged = {**DELIVER.staged, "where": "location"}
+        ctx = Ctx({"value:secret_id": SECRET, "location": "pve/919"})
+        for plain, shown in ((("where",), "pve/919"), ((), "<redacted>")):
+            book = Playbook("playbooks/x.yml", staged=staged, plain=plain)
+            AnsibleRun(ansible(tmp_path, "named"), "x", "run x", book).run(ctx)
+            assert report(tmp_path)["extra_vars"]["where"] == "pve/919"
+            assert ctx.progressed[-1] == f"openbao : Write <redacted> on {shown}"
+            with pytest.raises(StepFailed) as e:
+                AnsibleRun(ansible(tmp_path, "echo"), "x", "run x", book).run(ctx)
+            assert "refused <redacted> for <redacted>" in e.value.technical
+            assert f"on {shown}\n" in e.value.technical
 
     def test_a_run_past_its_bound_is_killed_with_what_it_started(self, tmp_path):
         run = AnsibleRun(ansible(tmp_path, "hang", bound=1), "deliver", "deliver", DELIVER)
@@ -229,6 +245,46 @@ class TestTheUndo:
         assert report(tmp_path)["argv"][:3] == ["playbooks/site-openbao.yml", "--tags", "remove"]
         assert report(tmp_path)["extra_vars"] == {"key": "new"}
 
+    @staticmethod
+    def skipping(tmp_path, scenario, answer=True):
+        counter = Playbook("playbooks/site-openbao.yml", tags=("remove",))
+        return step(tmp_path, scenario, counter=counter, skips=lambda ctx: answer)
+
+    def test_one_that_skips_what_does_not_answer_names_each_host_it_skipped(self, tmp_path):
+        assert self.skipping(tmp_path, "unreachable").undo(Ctx()) == (
+            "2 hosts ok, 2 changed; skipped srvvault3 (unreachable)"
+        )
+        assert self.skipping(tmp_path, "ok").undo(Ctx()) == "3 hosts ok, 2 changed"
+        down = {"srvvault2": "its node is down", "scratch": "it did not come up"}
+        assert self.skipping(tmp_path, "unreachable").undo(Ctx(down=down)) == (
+            "1 host ok, 2 changed; skipped scratch (it did not come up), srvvault2 (its node is "
+            "down), srvvault3 (unreachable)"
+        )
+
+    @pytest.mark.parametrize(
+        ("scenario", "error"),
+        [
+            ("failed", "remove: srvvault2 failed"),
+            ("failed+unreachable", "remove: srvvault2 failed"),
+            ("exit2", "remove exited 2"),
+            ("unreachable+exit1", "remove exited 1"),
+            ("nohosts", "remove ran on no host"),
+            ("norecap", "remove ended without a PLAY RECAP (exit 1)"),
+        ],
+    )
+    def test_one_that_skips_still_fails_on_everything_else(self, tmp_path, scenario, error):
+        with pytest.raises(StepFailed, match=re.escape(error) + "$"):
+            self.skipping(tmp_path, scenario).undo(Ctx())
+
+    def test_an_unreachable_host_fails_the_run_and_an_undo_that_skips_none(self, tmp_path):
+        with pytest.raises(StepFailed, match="srvvault3 unreachable$"):
+            self.skipping(tmp_path, "unreachable").run(Ctx())
+        with pytest.raises(StepFailed, match="srvvault3 unreachable$"):
+            self.skipping(tmp_path, "unreachable", answer=False).undo(Ctx())
+        counter = Playbook("playbooks/site-openbao.yml", tags=("remove",))
+        with pytest.raises(StepFailed, match="srvvault3 unreachable$"):
+            step(tmp_path, "unreachable", counter=counter).undo(Ctx())
+
 
 def test_recap_reads_the_last_play_recap_per_host():
     output = "\n".join(
@@ -249,10 +305,11 @@ def test_recap_reads_the_last_play_recap_per_host():
 def test_the_factory_builds_a_playbook_run_with_its_counter_run(tmp_path):
     factory = StepFactory(None, ansible=ansible(tmp_path))
     [run] = factory.playbook("deliver", "deliver it", DELIVER, no_undo="never")
-    assert (run.id, run.title, run.book, run.no_undo) == (
+    assert (run.id, run.title, run.book, run.no_undo, run.undo_skips(Ctx())) == (
         "ansible.run:deliver",
         "deliver it",
         DELIVER,
         "never",
+        False,
     )
     assert run.ansible is factory.ansible

@@ -30,6 +30,11 @@ class OpenBaoError(Exception):
         super().__init__(message)
         self.status = status
 
+    @property
+    def refused(self) -> bool:
+        """Whether OpenBao refused the request, which then changed nothing: a 4xx answer."""
+        return self.status is not None and 400 <= self.status < 500
+
 
 @dataclass(frozen=True)
 class Metadata:

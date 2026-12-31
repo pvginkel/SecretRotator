@@ -2,19 +2,21 @@
 kv.copy and kv.stamp; and the marker text a kind with marker leaves rewrites. No detail or error
 they report carries a value."""
 
+import contextlib
 import secrets
 import string
 from collections.abc import Mapping
 
 from secret_rotator.contract import MARKER_VALUE, dump_entry, entry_name, load_entry
 from secret_rotator.model import Context, Step, StepFailed, expiry_name, value_name
-from secret_rotator.openbao import Version
+from secret_rotator.openbao import OpenBaoError, Version
 from secret_rotator.state import LeafState
 
 URLSAFE = string.ascii_letters + string.digits + "-_"
 # 43 URL-safe characters carry more than 32 random bytes: above Kibana's 32-character
 # encryptionKey minimum (slice 044 close-out A8).
 DEFAULT_LENGTH = 43
+WRITE = "kv.write"  # the type and the id of a plan's one write of its primary leaf
 
 
 class RandomGenerate(Step):
@@ -78,10 +80,25 @@ def _holds(version: Version, values: Mapping[str, str | None]) -> bool:
     return all(version.data.get(key) == value for key, value in values.items())
 
 
+def _from_name(step: str) -> str:
+    """The staging name of the version a KvPatch started from, by the step's id: it stands while a
+    patch of the step has landed or may have, and is empty when OpenBao refused every one."""
+    return f"{step}:from"
+
+
+def unwritten(ctx: Context) -> bool:
+    """Whether the plan's new values never reached its primary leaf: its kv.write sent no patch, or
+    OpenBao refused each. One whose outcome is not known, its answer lost or the rotator killed over
+    it, counts as written, and so does one a rollback has undone: a version of the leaf holds the
+    values."""
+    return not ctx.staged(_from_name(WRITE))
+
+
 class KvPatch(Step):
     """Patches data keys of one leaf to staged values by KV v2 patch, so the leaf's other keys are
     never rewritten, and verifies them by read-back. The version it started from is staged before
-    it writes; its undo patches the same keys back to their values in that version."""
+    it writes, and cleared again when OpenBao refuses the patch and no run before it may have
+    landed; its undo patches the same keys back to their values in that version."""
 
     mutates = True
 
@@ -90,28 +107,35 @@ class KvPatch(Step):
         self.leaf = leaf
         self.values = dict(values)  # data key -> the staging name of its new value
 
-    def _patch(self, ctx: Context, want: Mapping[str, str | None], current: Version) -> int:
-        version = ctx.bao.patch(self.leaf, dict(want), cas=current.number)
+    def _verify(self, ctx: Context, want: Mapping[str, str | None]) -> None:
         if not _holds(_current(ctx, self.leaf), want):
             raise StepFailed(f"the read-back of {self.leaf} does not hold what was written")
-        return version
 
     def run(self, ctx: Context) -> str:
         want = {key: ctx.staged(name) for key, name in self.values.items()}
         if missing := sorted(key for key, value in want.items() if value is None):
             raise StepFailed(f"no new value is staged for {', '.join(missing)}")
         current = _current(ctx, self.leaf)
-        memo = f"{self.id}:from"
-        if ctx.staged(memo) is None:
+        memo = _from_name(self.id)
+        first = not ctx.staged(memo)
+        if first:
             ctx.stage(memo, str(current.number))
         start = ctx.staged(memo)
         if _holds(current, want):
             return f"v{start} → v{current.number}"
-        return f"v{start} → v{self._patch(ctx, want, current)}"
+        try:
+            version = ctx.bao.patch(self.leaf, want, cas=current.number)
+        except OpenBaoError as e:
+            if first and e.refused:
+                with contextlib.suppress(OpenBaoError):  # uncleared, it counts as written
+                    ctx.stage(memo, "")
+            raise
+        self._verify(ctx, want)
+        return f"v{start} → v{version}"
 
     def undo(self, ctx: Context) -> str:
-        memo = ctx.staged(f"{self.id}:from")
-        if memo is None:
+        memo = ctx.staged(_from_name(self.id))
+        if not memo:
             return "nothing was written"
         start = int(memo)
         old = ctx.bao.read(self.leaf, version=start)
@@ -121,16 +145,18 @@ class KvPatch(Step):
         current = _current(ctx, self.leaf)
         if _holds(current, want):
             return f"holds v{start}'s values"
-        return f"v{start}'s values back as v{self._patch(ctx, want, current)}"
+        version = ctx.bao.patch(self.leaf, want, cas=current.number)
+        self._verify(ctx, want)
+        return f"v{start}'s values back as v{version}"
 
 
 class KvWrite(KvPatch):
     """The new values of the plan's keys, written to the primary leaf."""
 
-    type = "kv.write"
+    type = WRITE
 
     def __init__(self, leaf: str, keys: tuple[str, ...]):
-        super().__init__("kv.write", f"write {leaf}", leaf, {k: value_name(k) for k in keys})
+        super().__init__(WRITE, f"write {leaf}", leaf, {k: value_name(k) for k in keys})
 
 
 class KvCopy(KvPatch):

@@ -5,15 +5,17 @@ SSH answers, generates the new keypair, authorises and proves it on every host w
 logs in with the old key, commits its public half to the Ansible repo, writes the leaf and its
 copy, switches srviac's copy, rolls the KubeCoder controller and takes the old key off every host
 logging in with the new one, and shuts the VMs it started down; a failed plan rolls back in
-reverse; an always-up host that does not answer skips the plan at night, as does a VM that does not
-come up, and the nightly run rotates it with no operator. ansible-playbook plays the rotation
-playbook on an estate of hosts (fake_ansible_playbook.py rotate), ssh the hosts' answers
-(fake_ssh.py)."""
+reverse, past a host that is down while the leaf was not written, and stops at it from the write on;
+a run's output shows where a VM runs and neither half of a key; an always-up host that does not
+answer skips the plan at night, as does a VM that does not come up, and the nightly run rotates it
+with no operator. ansible-playbook plays the rotation playbook on an estate of hosts
+(fake_ansible_playbook.py rotate), ssh the hosts' answers (fake_ssh.py)."""
 
 import datetime
 import itertools
 import json
 import sys
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -51,7 +53,7 @@ from secret_rotator.kinds.ssh_key import (
 from secret_rotator.kinds.ssh_key.hosts import INVENTORY, Hosts, hosts
 from secret_rotator.kinds.ssh_key.steps import Reach
 from secret_rotator.listing import credential
-from secret_rotator.model import Action, NoAnswer
+from secret_rotator.model import Action, Finished, NoAnswer, Progress
 from secret_rotator.plan import PlanError, make, of_leaf
 from secret_rotator.sshsteps import Ssh, generate, public_line
 from secret_rotator.switches import Switches
@@ -393,6 +395,7 @@ class TestThePlan:
                 **where,
             },
         }
+        assert {b.plain for b in runs.values()} == {tuple(where)}
         assert add.vms == remove.vms == MAY_BE_OFF
         assert [s.id for s in plan.steps if s.vms] == [ADD, REMOVE]
         reach = steps["ssh_key.reach"]
@@ -565,6 +568,215 @@ class TestTheRuns:
         assert world.text() == world.old_public + "\n"
 
 
+class TestARollbackPastAHostThatIsDown:
+    """The add run's undo with a host down: skipped until the leaf was written, waited for from
+    then on."""
+
+    UNREACHABLE = f"{PLAYBOOK}: pve1 unreachable"
+
+    @staticmethod
+    def refuse_the_commit(world):
+        world.bao.leaves[CREDENTIALS]["data"]["token"] = "SECRET-a-token-github-refuses"
+
+    @staticmethod
+    def refuse_the_write(world):
+        world.bao.refuse["PATCH", f"kv/data/{LEAF}"] = 403
+
+    @staticmethod
+    def lose_the_write(world):
+        world.bao.broken["PATCH", f"kv/data/{LEAF}"] = urllib.error.URLError("timed out")
+
+    @staticmethod
+    def lose_the_write_s_answer(world):
+        real = world.bao.patch_data
+
+        def patch_data(leaf, *args):
+            answer = real(leaf, *args)
+            if leaf == LEAF:
+                del world.bao.patch_data
+                raise urllib.error.URLError("timed out")
+            return answer
+
+        world.bao.patch_data = patch_data
+
+    @staticmethod
+    def fail_the_switch(world):
+        world.key.copy.unlink()
+        world.key.copy.parent.rmdir()  # as in a container without srviac's mount
+
+    def failed(self, world, break_, at):
+        """The executor of a run that failed at that step, what broke it mended."""
+        break_(world)
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        assert world.failure().step.id == at
+        world.bao.refuse.clear()
+        world.bao.broken.clear()
+        world.key.copy.parent.mkdir(exist_ok=True)
+        return executor
+
+    def undo_detail(self, world):
+        """The finished line of the add run's undo."""
+        (done,) = [
+            e
+            for e in world.recorder.events
+            if isinstance(e, Finished) and e.step.id == ADD and e.action is Action.UNDO and e.ok
+        ]
+        return done.detail
+
+    @staticmethod
+    def new_key_on(world):
+        """The hosts that authorise the new public half, the VMs included."""
+        new = key_of(world.runs()[0]["public"])
+        held = world.estate()["authorized"]
+        return [host for host, keys in held.items() if new in map(key_of, keys)]
+
+    @pytest.mark.parametrize(
+        ("break_", "at"), [(refuse_the_commit, COMMIT), (refuse_the_write, "kv.write")]
+    )
+    def test_before_the_write_it_takes_the_key_off_every_other_host_and_finishes(
+        self, tmp_path, break_, at
+    ):
+        world = World(tmp_path)
+        executor = self.failed(world, break_, at)
+        world.put_estate(unreachable={"absent": ["pve1"]})
+        assert executor.abort() is Outcome.ROLLED_BACK
+        assert self.new_key_on(world) == ["pve1"]
+        assert self.undo_detail(world) == "6 hosts ok, 5 changed; skipped pve1 (unreachable)"
+        assert flight_of(world.bao, LEAF) is None and world.held() == world.old
+        assert world.bao.version(LEAF) == 1
+        assert world.vm.status == "stopped"
+
+    def test_a_host_that_goes_down_during_the_add_run_fails_it_and_is_skipped_by_its_undo(
+        self, tmp_path
+    ):
+        world = World(tmp_path)
+        world.put_estate(unreachable={"present": ["pve1"], "absent": ["pve1"]})
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        assert (world.failure().step.id, world.failure().error) == (ADD, self.UNREACHABLE)
+        assert executor.abort() is Outcome.ROLLED_BACK
+        assert world.authorized() == world.everywhere(world.old_public, OTHER)
+        assert self.undo_detail(world) == "6 hosts ok, 5 changed; skipped pve1 (unreachable)"
+
+    @pytest.mark.parametrize(
+        ("cannot_come_up", "why"),
+        [
+            (
+                lambda world: setattr(world.vm, "agent", None),
+                f"{DEV_VM} did not answer within 15 min: its guest agent does not answer: qm guest "
+                f"cmd 919 ping on pve exited 255: QEMU guest agent is not running",
+            ),
+            (
+                lambda world: world.pve_cluster.refused.add("start"),
+                "qm start 919 on pve exited 255: start failed: refused",
+            ),
+            (
+                lambda world: world.pve_cluster.down.add("pve"),
+                "qm start 919 on pve exited 255: ssh: connect to host pve port 22: No route to "
+                "host",
+            ),
+        ],
+        ids=["no agent", "start refused", "node down"],
+    )
+    def test_before_the_write_a_vm_that_does_not_come_up_is_left_alone_and_named(
+        self, tmp_path, cannot_come_up, why
+    ):
+        world = World(tmp_path)
+        executor = self.failed(world, self.refuse_the_commit, COMMIT)
+        cannot_come_up(world)
+        assert executor.abort() is Outcome.ROLLED_BACK
+        assert world.runs()[-1]["vms"] == {DEV_VM: "absent", SCRATCH: "absent"}
+        assert self.new_key_on(world) == [DEV_VM]
+        assert self.undo_detail(world) == f"6 hosts ok, 5 changed; skipped {DEV_VM} ({why})"
+        assert flight_of(world.bao, LEAF) is None
+
+    def test_before_the_write_a_node_gone_for_minutes_goes_with_every_vm_it_may_run(self, tmp_path):
+        world = World(tmp_path)
+        world.vm.status = "running"
+        executor = self.failed(world, self.refuse_the_commit, COMMIT)
+        world.pve_cluster.offline = {"pve"}
+        world.put_estate(unreachable={"absent": ["pve"]})
+        assert executor.abort() is Outcome.ROLLED_BACK
+        assert self.new_key_on(world) == ["pve", DEV_VM]
+        detail = self.undo_detail(world)
+        assert detail.startswith(
+            f"4 hosts ok, 4 changed; skipped pve (unreachable), {DEV_VM} (the PVE cluster does not "
+            f"show whether {DEV_VM} exists: "
+        )
+        assert f", {SCRATCH} (the PVE cluster does not show whether {SCRATCH} exists: " in detail
+
+    @pytest.mark.parametrize(
+        ("break_", "at"),
+        [
+            (lose_the_write, "kv.write"),
+            (lose_the_write_s_answer, "kv.write"),
+            (fail_the_switch, f"ssh.key_copy:{KEY}"),
+        ],
+    )
+    def test_from_the_write_on_it_stops_at_the_host_until_it_answers(self, tmp_path, break_, at):
+        world = World(tmp_path)
+        executor = self.failed(world, break_, at)
+        world.put_estate(unreachable={"absent": ["pve1"]})
+        assert executor.abort() is Outcome.ROLLBACK_FAILED
+        assert (world.failure().step.id, world.failure().error) == (ADD, self.UNREACHABLE)
+        assert world.held() == world.old
+        assert flight_of(world.bao, LEAF).rolling_back
+        assert world.executor().run() is Outcome.ROLLBACK_FAILED
+        world.put_estate(unreachable={})
+        assert world.executor().run() is Outcome.ROLLED_BACK  # secret-rotator run <path>
+        assert world.authorized() == world.everywhere(world.old_public, OTHER)
+        assert flight_of(world.bao, LEAF) is None
+
+    def test_from_the_write_on_it_stops_at_a_vm_that_does_not_come_up(self, tmp_path):
+        world = World(tmp_path)
+        executor = self.failed(world, self.fail_the_switch, f"ssh.key_copy:{KEY}")
+        world.pve_cluster.refused = {"start"}
+        ran = len(world.runs())
+        assert executor.abort() is Outcome.ROLLBACK_FAILED
+        assert (world.failure().step.id, world.failure().error) == (
+            ADD,
+            "qm start 919 on pve exited 255: start failed: refused",
+        )
+        assert len(world.runs()) == ran and flight_of(world.bao, LEAF).rolling_back
+        world.pve_cluster.refused = set()
+        assert world.executor().run() is Outcome.ROLLED_BACK
+        assert world.authorized() == world.everywhere(world.old_public, OTHER)
+
+    def test_a_host_that_answers_and_fails_stops_it_before_the_write_too(self, tmp_path):
+        world = World(tmp_path)
+        executor = self.failed(world, self.refuse_the_commit, COMMIT)
+        world.put_estate(fail={"absent": ["pve1"]}, unreachable={"absent": ["wrkdev"]})
+        assert executor.abort() is Outcome.ROLLBACK_FAILED
+        assert world.failure().error == f"{PLAYBOOK}: pve1 failed"
+        assert flight_of(world.bao, LEAF).rolling_back
+
+    def test_the_removal_and_its_undo_skip_no_host(self, tmp_path):
+        world = World(tmp_path)
+        world.put_estate(unreachable={"absent": ["pve1"]})
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        assert (world.failure().step.id, world.failure().error) == (REMOVE, self.UNREACHABLE)
+        world.put_estate(unreachable={"present": ["pve1"]})
+        assert executor.abort() is Outcome.ROLLBACK_FAILED
+        assert (world.failure().step.id, world.failure().error) == (REMOVE, self.UNREACHABLE)
+        assert world.undone() == [(Action.UNDO, REMOVE)]
+
+
+def test_a_run_s_output_shows_where_each_vm_runs_and_neither_half_of_a_key(tmp_path):
+    world = World(tmp_path)
+    world.put_estate(echo=True, fail={"present": ["pve1"]})
+    assert world.executor().run() is Outcome.FAILED
+    where = f"{{'{DEV_VM}': 'pve/919', '{SCRATCH}': 'absent'}}"
+    progress = [e.detail for e in world.recorder.events if isinstance(e, Progress)]
+    assert f"Set <redacted> where {where}" in progress
+    assert f"FAILED! => <redacted> where {where} proven with <redacted>" in (
+        world.failure().technical
+    )
+    ran = world.runs()[0]
+    assert not any(ran["public"] in t or ran["private"] in t for t in world.texts())
+
+
 class TestTheReach:
     def test_a_host_that_refuses_the_login_or_its_host_key_answers(self, tmp_path):
         world = World(tmp_path)
@@ -722,3 +934,30 @@ class TestTheNight:
         assert world.runs() == [] and world.messages() == []
         assert world.pve_cluster.commands() == [("pve", "start"), ("pve", "shutdown")]
         assert world.vm.status == "stopped"
+
+    def test_a_host_that_goes_down_before_the_write_leaves_the_leaf_due_again(self, tmp_path):
+        world = World(tmp_path)
+        world.bao.leaves[CREDENTIALS]["data"]["token"] = "SECRET-a-token-github-refuses"
+        world.put_estate(unreachable={"absent": ["pve1"]})
+        nights = Nights(world)
+        nights()
+        undone = "✓ undo: authorise the new key for ansible on every host and log in with it"
+        (line,) = [ln for ln in nights.lines if undone in ln]
+        assert "6 hosts ok, 5 changed; skipped pve1 (unreachable)" in line
+        assert any("The run rolls it back" in m for m in nights.telegram.messages)
+        assert not any("part-way" in m for m in nights.telegram.messages)
+        assert flight_of(world.bao, LEAF) is None
+        assert state_of(world.bao, LEAF).failed_nights == 1
+
+    def test_one_that_goes_down_after_it_leaves_the_leaf_in_flight_and_sends_a_message(
+        self, tmp_path
+    ):
+        world = World(tmp_path)
+        world.key.copy.unlink()
+        world.key.copy.parent.rmdir()
+        world.put_estate(unreachable={"absent": ["pve1"]})
+        nights = Nights(world)
+        nights()
+        (message,) = [m for m in nights.telegram.messages if "pve1 unreachable" in m]
+        assert f"part-way: `secret-rotator run {LEAF}` continues it" in message
+        assert flight_of(world.bao, LEAF).rolling_back

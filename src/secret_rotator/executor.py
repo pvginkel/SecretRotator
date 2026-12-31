@@ -12,13 +12,14 @@ only the plan of the kind and keys recorded resumes it. The staging leaf also ho
 plan's steps produced, what their undos need, and, while a rollback runs, how far it got.
 
 A VM that may be off is up whenever a step on it (Step.vms) or its undo runs: the plan's vm.start
-brings it up, the first time a run or an abort needs it (vmsteps). Each run and each abort ends by
-shutting down every VM the plan's staging leaf records the plan started, whatever its outcome, so a
-plan resumed or rolled back leaves a VM as it found it; the record lives as long as the staging
-leaf, so a later process shuts down a VM an earlier one started. A VM of the plan's that a run
-before it, of any plan, could not shut down is shut down with them. One that cannot be shut down is
-recorded in the run state, before the staging leaf goes, and is a line of the run: it changes
-nothing of how the run or abort ends.
+brings it up, the first time a run or an abort needs it (vmsteps). One that does not come up fails
+the step or the undo there, unless the undo skips a host that does not answer (Step.undo_skips): it
+then runs without the VM. Each run and each abort ends by shutting down every VM the plan's staging
+leaf records the plan started, whatever its outcome, so a plan resumed or rolled back leaves a VM as
+it found it; the record lives as long as the staging leaf, so a later process shuts down a VM an
+earlier one started. A VM of the plan's that a run before it, of any plan, could not shut down is
+shut down with them. One that cannot be shut down is recorded in the run state, before the staging
+leaf goes, and is a line of the run: it changes nothing of how the run or abort ends.
 
 In a plan with a step that logs in to a host as ansible (Plan.logs_in), the file every such login
 names holds the key its leaf holds (ansiblekey) before each step, undo and re-run, and before the
@@ -137,6 +138,7 @@ class _RunContext:
         self.state = executor.state
         self.now = executor.clock()
         self.left_up = executor.left_up
+        self.down: dict[str, str] = {}
 
     def progress(self, detail: str) -> None:
         if (stop := self.executor._stop_in(self.action)) is not None:
@@ -272,11 +274,20 @@ class Executor:
         """What a step needs before it, its undo or its re-run: in a plan that logs in as ansible,
         the rotator's Ansible key file holding the key its leaf holds, the one a step before wrote
         there or took back or a rotation of another process; and each VM the step acts on
-        (Step.vms) up, through the plan's vm.start of it, once per run or abort."""
+        (Step.vms) up, through the plan's vm.start of it, once per run or abort. A VM that does not
+        come up is left out of an undo that skips it (Step.undo_skips) and fails anything else."""
         self._follow()
         for guest in step.vms:
-            if guest not in self._up:
+            if guest in self._up:
+                continue
+            try:
                 self.starts[guest].up(ctx)
+            except StepFailed as e:
+                if ctx.action is not Action.UNDO or not step.undo_skips(ctx):
+                    raise
+                self.starts[guest].leave_out(ctx)
+                ctx.down[guest] = e.error
+            else:
                 self._up.add(guest)
 
     def _follow(self) -> None:

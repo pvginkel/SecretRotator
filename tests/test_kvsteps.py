@@ -1,14 +1,24 @@
 """The generic KV steps (design §4.2): random.generate's default and shape, kv.write and kv.copy
-as KV v2 patches with read-back and an undo to the version they started from, and kv.stamp's one
-check-and-set write of the run state with ISO-dated per-key stamps, after each key's expires_at
-written from what its plan staged, or cleared."""
+as KV v2 patches with read-back and an undo to the version they started from; whether a plan's
+kv.write may have landed (unwritten); and kv.stamp's one check-and-set write of the run state with
+ISO-dated per-key stamps, after each key's expires_at written from what its plan staged, or
+cleared."""
+
+import urllib.error
 
 import pytest
 from fixtures import edit, fields_of
 from plans import COPY, LEAF, NOW, client, fake, put_state, run_state, state_of
 
 from secret_rotator.contract import STATE_LEAF
-from secret_rotator.kvsteps import URLSAFE, KvCopy, KvStamp, KvWrite, RandomGenerate
+from secret_rotator.kvsteps import (
+    URLSAFE,
+    KvCopy,
+    KvStamp,
+    KvWrite,
+    RandomGenerate,
+    unwritten,
+)
 from secret_rotator.model import StepFailed, expiry_name, value_name
 from secret_rotator.openbao import OpenBaoError
 from secret_rotator.state import LeafState
@@ -163,6 +173,95 @@ class TestKvWrite:
         bao.leaves[LEAF]["history"].clear()
         with pytest.raises(StepFailed, match="version 1 of"):
             step.undo(ctx)
+
+
+class TestUnwritten:
+    """Whether the new values never reached the primary leaf, as a step's undo asks it."""
+
+    PATCH = ("PATCH", f"kv/data/{LEAF}")
+
+    def write(self, bao, ctx, error=None):
+        step = KvWrite(LEAF, ("token",))
+        if error is None:
+            return step.run(ctx)
+        with pytest.raises(OpenBaoError, match=error):
+            step.run(ctx)
+        return None
+
+    def ctx(self, bao):
+        return Ctx(bao, **{value_name("token"): "NEW"})
+
+    def test_until_the_kv_write_patches_the_leaf(self):
+        bao = fake()
+        ctx = self.ctx(bao)
+        assert unwritten(ctx)
+        bao.refuse["GET", f"kv/data/{LEAF}"] = 500
+        self.write(bao, ctx, "HTTP 500")
+        assert unwritten(ctx)
+        bao.refuse.clear()
+        KvCopy(COPY, "token", "token").run(ctx)
+        assert unwritten(ctx)  # a copy's leaf is not the plan's
+        self.write(bao, ctx)
+        assert not unwritten(ctx)
+
+    def test_a_write_its_undo_took_back_was_written_all_the_same(self):
+        bao = fake()
+        ctx = self.ctx(bao)
+        self.write(bao, ctx)
+        assert KvWrite(LEAF, ("token",)).undo(ctx) == "v1's values back as v3"
+        assert not unwritten(ctx)
+
+    def test_one_openbao_refused_never_reached_it(self):
+        bao = fake()
+        ctx = self.ctx(bao)
+        for _ in range(2):  # a Retry refused as well
+            bao.refuse[self.PATCH] = 403
+            self.write(bao, ctx, "HTTP 403")
+            assert unwritten(ctx) and bao.version(LEAF) == 1
+            assert KvWrite(LEAF, ("token",)).undo(ctx) == "nothing was written"
+        bao.refuse.clear()
+        self.write(bao, ctx)
+        assert not unwritten(ctx)
+
+    @pytest.mark.parametrize("lost", ["answer", "request", "500"])
+    def test_one_whose_outcome_is_not_known_counts_as_written(self, lost):
+        bao = fake()
+        ctx = self.ctx(bao)
+        if lost == "answer":
+            real = bao.patch_data
+
+            def patch_data(*args):
+                real(*args)
+                raise urllib.error.URLError("the connection was reset")
+
+            bao.patch_data = patch_data
+        elif lost == "request":
+            bao.broken[self.PATCH] = urllib.error.URLError("the connection was reset")
+        else:
+            bao.refuse[self.PATCH] = 500
+        self.write(bao, ctx, "HTTP 500" if lost == "500" else "transport error")
+        assert not unwritten(ctx)
+        # A Retry that OpenBao refuses says nothing of the write before it.
+        bao.broken.clear()
+        bao.refuse[self.PATCH] = 403
+        if lost != "answer":
+            self.write(bao, ctx, "HTTP 403")
+        assert not unwritten(ctx)
+
+    def test_a_refusal_it_cannot_record_counts_as_written_and_reads_as_it_was(self):
+        bao = fake()
+        ctx = self.ctx(bao)
+        bao.refuse[self.PATCH] = 403
+        stage = ctx.stage
+
+        def refused(name, value):
+            if value == "":
+                raise OpenBaoError("POST the staging leaf: HTTP 403", 403)
+            stage(name, value)
+
+        ctx.stage = refused
+        self.write(bao, ctx, f"^PATCH kv/data/{LEAF}: HTTP 403")
+        assert not unwritten(ctx)
 
 
 class TestKvCopy:

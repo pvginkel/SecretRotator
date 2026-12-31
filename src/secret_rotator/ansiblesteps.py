@@ -1,6 +1,7 @@
 """The generic step ansible.run of design §4.2: a playbook run from the Ansible checkout that
 iac-impl clones into the iac container, which succeeds on a PLAY RECAP with no failed or
-unreachable host. Its undo is a counter-run where the plan names one."""
+unreachable host. Its undo is a counter-run where the plan names one, which skips a host that does
+not answer while the plan says so."""
 
 import contextlib
 import json
@@ -21,6 +22,7 @@ from secret_rotator.model import Context, Step, StepFailed
 ANSIBLE_DIR = Path("/work/Ansible/ansible")
 COMMAND = ("ansible-playbook",)
 RUN_BOUND = 1200  # seconds
+UNREACHABLE = 4  # ansible-playbook's exit code when a host was unreachable
 TAIL = 200  # the lines of a failed run's output kept as its technical detail
 RECAP_LINE = re.compile(r"(?P<host>\S+)\s+:\s+(?P<counts>(?:[a-z]+=\d+\s*)+)")
 COUNT = re.compile(r"([a-z]+)=(\d+)")
@@ -34,6 +36,8 @@ class Playbook:
     tags: tuple[str, ...] = ()
     staged: Mapping[str, str] = field(default_factory=dict)  # extra var -> its staging name
     extra: Mapping[str, str] = field(default_factory=dict)  # extra var -> its value, no secret
+    # The staged extra vars whose values are no secret: every other one's is redacted.
+    plain: tuple[str, ...] = ()
 
     def __str__(self) -> str:
         return self.path + (f" --tags {','.join(self.tags)}" if self.tags else "")
@@ -147,11 +151,14 @@ def redact(text: str, values: Mapping[str, str]) -> str:
 class AnsibleRun(Step):
     """Runs a playbook (tags, extra vars) and verifies its PLAY RECAP: at least one host, none
     failed or unreachable, and the run exited 0. A secret it hands the playbook is staged, read
-    when it runs, and goes in the extra-vars file; its output is kept with every such value
-    redacted.
+    when it runs, and goes in the extra-vars file; its progress and the output it keeps have every
+    staged value redacted but those the Playbook says are plain.
 
     counter: the run that takes this one's change out again, its undo; a playbook run is
-    idempotent, so the counter-run also leaves a run that did not land as it is. Without one the
+    idempotent, so the counter-run also leaves a run that did not land as it is. skips: while it
+    answers True, the counter-run skips a host that does not answer, one the PLAY RECAP counts as
+    unreachable or a VM of the step's the executor could not get up (Step.undo_skips), and its
+    finished line names each; a host that failed fails it all the same. Without a counter-run the
     step has no undo, and no_undo says why; a run that never started, or whose PLAY RECAP shows no
     host changed, then reports that the step did not land; one killed at its bound, or that
     ended without a recap, counts as landed (Step.no_undo)."""
@@ -171,11 +178,13 @@ class AnsibleRun(Step):
         *,
         no_undo: str = "",
         vms: tuple[str, ...] = (),
+        skips: Callable[[Context], bool] | None = None,
     ):
         super().__init__(f"ansible.run:{name}", title)
         self.ansible = ansible
         self.book = book
         self.counter = counter
+        self.skips = skips
         self.vms = vms
         if counter is None:
             self.undo = None
@@ -185,21 +194,25 @@ class AnsibleRun(Step):
         return self._play(ctx, self.book)
 
     def undo(self, ctx: Context) -> str:
-        return self._play(ctx, self.counter)
+        return self._play(ctx, self.counter, skips=self.undo_skips(ctx))
+
+    def undo_skips(self, ctx: Context) -> bool:
+        return self.skips is not None and self.skips(ctx)
 
     def _failed(self, error: str, tail: str = "", *, changed: bool) -> StepFailed:
         """The run's failure, known to have changed a host or not."""
         return StepFailed(error, tail, landed=changed or self.counter is not None)
 
-    def _play(self, ctx: Context, book: Playbook) -> str:
+    def _play(self, ctx: Context, book: Playbook, *, skips: bool = False) -> str:
         values = {var: ctx.staged(name) for var, name in book.staged.items()}
         if missing := sorted(var for var, value in values.items() if value is None):
             raise self._failed(f"no value is staged for {', '.join(missing)}", changed=False)
+        secret = {var: value for var, value in values.items() if var not in book.plain}
         try:
-            ran = self.ansible.run(book, values, lambda task: ctx.progress(redact(task, values)))
+            ran = self.ansible.run(book, values, lambda task: ctx.progress(redact(task, secret)))
         except StepFailed as e:  # Ansible.run raises it only before the playbook starts
             raise self._failed(e.error, e.technical, changed=False) from e
-        output = redact(ran.output, values)
+        output = redact(ran.output, secret)
         tail = "\n".join(output.splitlines()[-TAIL:])
         hosts = recap(output)
         if ran.code is None:
@@ -210,13 +223,19 @@ class AnsibleRun(Step):
         bad = [
             f"{host} {what}"
             for host, counts in sorted(hosts.items())
-            for what in ("failed", "unreachable")
+            for what in (("failed",) if skips else ("failed", "unreachable"))
             if counts.get(what)
         ]
         if bad:
             raise self._failed(f"{book}: {', '.join(bad)}", tail, changed=bool(changed))
         if not hosts:
             raise self._failed(f"{book} ran on no host", tail, changed=False)
-        if ran.code != 0:
+        unreachable = [host for host, counts in hosts.items() if counts.get("unreachable")]
+        if ran.code != (UNREACHABLE if unreachable else 0):
             raise self._failed(f"{book} exited {ran.code}", tail, changed=bool(changed))
-        return f"{len(hosts)} host{'s' if len(hosts) != 1 else ''} ok, {changed} changed"
+        skipped = {**ctx.down, **dict.fromkeys(unreachable, "unreachable")} if skips else {}
+        ok = len(hosts.keys() - skipped.keys())
+        done = f"{ok} host{'s' if ok != 1 else ''} ok, {changed} changed"
+        if not skipped:
+            return done
+        return f"{done}; skipped {', '.join(f'{h} ({why})' for h, why in sorted(skipped.items()))}"

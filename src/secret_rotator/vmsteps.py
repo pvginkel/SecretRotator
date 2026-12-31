@@ -44,7 +44,8 @@ SHUTDOWN_TIMEOUT = 300  # seconds
 PVE_BOUND = SHUTDOWN_TIMEOUT + 60  # seconds: an ssh call to a node, a qm shutdown included
 BOOT_BOUND, BOOT_POLL = 900, 10  # seconds: a boot of microk8s and microceph
 RUNNING, STOPPED = "running", "stopped"
-ABSENT = "absent"  # where a VM the cluster does not list runs (location_name)
+# Where a VM runs (location_name) that the cluster does not list, or that an undo leaves out.
+ABSENT = "absent"
 # PVE lists a VM's uptime as its node last reported it, some seconds ago: a VM reads as started that
 # much later than it was.
 UPTIME_LAG = datetime.timedelta(seconds=60)
@@ -59,7 +60,8 @@ def started_name(guest: str) -> str:
 def location_name(guest: str) -> str:
     """The staging name of where the VM runs, `<node>/<vmid>` (`pve/919`), or ABSENT: staged by
     its vm.start, in each run or abort before the first step on the VM, for the steps on it
-    (Ansible slice 060's ruling A1: the key rotation's playbook takes it as an extra var)."""
+    (Ansible slice 060's ruling A1: the key rotation's playbook takes it as an extra var). ABSENT
+    too for an undo that runs without the VM, which did not come up (Step.undo_skips)."""
     return f"vm.start:{guest}:location"
 
 
@@ -214,6 +216,10 @@ class VmStart(Step):
             failed=NoAnswer,
         )
         return done
+
+    def leave_out(self, ctx: Context) -> None:
+        """Has the undo that comes next leave the VM alone, as one that does not exist."""
+        ctx.stage(location_name(self.guest), ABSENT)
 
     def unanswered_on(self, bao: OpenBao) -> str | None:
         """Why a step on the VM does not answer; None when every one does."""

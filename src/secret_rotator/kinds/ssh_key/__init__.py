@@ -8,7 +8,12 @@ logs in with the old key. It then commits the public half to the Ansible repo's 
 (ansiblekey), switches srviac's copy of the key (ssh.key_copy), activates, and runs the playbook
 again, logging in with the new key, to take exactly the old public half off every host. Every
 mutating step has an undo, so a failed plan rolls back in reverse; with no operator step it runs
-at night."""
+at night.
+
+The rollback takes the new public half off every host. Before the leaf was written it skips a host
+that does not answer: the new private half goes with the plan's staging leaf, so what stays on that
+host opens nothing. From the write on a version of the leaf keeps the private half, and the rollback
+stops at such a host until it answers."""
 
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -16,6 +21,7 @@ from pathlib import Path
 from secret_rotator.ansiblesteps import Playbook
 from secret_rotator.kinds.ssh_key.hosts import INVENTORY, Hosts, InventoryError, hosts
 from secret_rotator.kinds.ssh_key.steps import Reach
+from secret_rotator.kvsteps import unwritten
 from secret_rotator.model import Context, Step, StepFailed, value_name
 from secret_rotator.plan import PlanContext, PlanError, Target, tool_part
 from secret_rotator.sshsteps import old_name, old_public_name, public_name
@@ -37,8 +43,13 @@ def book(found: Hosts, state: str, public: str, private: str | None = None) -> P
     staged = {"key_rotation_public": public}
     if private is not None:
         staged["key_rotation_private"] = private
-    staged |= {f"key_rotation_vm_{vm}": location_name(vm) for vm in found.may_be_off}
-    return Playbook(PLAYBOOK, staged=staged, extra={"key_rotation_state": state})
+    where = {f"key_rotation_vm_{vm}": location_name(vm) for vm in found.may_be_off}
+    return Playbook(
+        PLAYBOOK,
+        staged=staged | where,
+        extra={"key_rotation_state": state},
+        plain=tuple(where),
+    )
 
 
 def committed(key: str) -> Callable[[Context, str], str]:
@@ -94,6 +105,7 @@ class SshKey:
             book(found, "present", new, value_name(key)),
             book(found, "absent", new),
             vms=found.may_be_off,
+            skips=unwritten,
         )
         remove = steps.playbook(
             "remove-old-key",

@@ -84,6 +84,9 @@ class Context(Protocol):
     state: State  # the run state, which kv.stamp writes
     now: datetime.datetime  # UTC
     left_up: Mapping[str, LeftUp]  # the VMs earlier plans started and could not shut down
+    # The step's VMs (Step.vms) the executor could not get up for an undo that skips them
+    # (Step.undo_skips), each with why.
+    down: Mapping[str, str]
 
     def progress(self, detail: str) -> None:
         """A live detail of the running step: `1/2 Ready`."""
@@ -178,6 +181,12 @@ class Step(abc.ABC):
         instead, once it has that VM up. A system that answers and refuses is no reason: the step
         fails on it."""
         return None
+
+    def undo_skips(self, ctx: Context) -> bool:
+        """Whether its undo, run now, skips a host that does not answer and finishes on the others.
+        Such an undo also runs when the executor cannot get one of the step's VMs (vms) up: that VM
+        is staged as absent and named in ctx.down. Any other undo fails there."""
+        return False
 
     @abc.abstractmethod
     def run(self, ctx: Context) -> str | None:

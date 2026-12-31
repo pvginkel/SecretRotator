@@ -194,10 +194,21 @@ class StepFactory:
         *,
         no_undo: str = "",
         vms: Iterable[str] = (),
+        skips: Callable[[Context], bool] | None = None,
     ) -> list[Step]:
         """A playbook run, its id ansible.run:<name>; counter: the run that undoes it; vms: the VMs
-        that may be off it reaches (Step.vms)."""
-        step = AnsibleRun(self.ansible, name, title, book, counter, no_undo=no_undo, vms=tuple(vms))
+        that may be off it reaches (Step.vms); skips: while it answers True, the counter-run skips a
+        host that does not answer (AnsibleRun)."""
+        step = AnsibleRun(
+            self.ansible,
+            name,
+            title,
+            book,
+            counter,
+            no_undo=no_undo,
+            vms=tuple(vms),
+            skips=skips,
+        )
         return [step]
 
     def commit_file(
