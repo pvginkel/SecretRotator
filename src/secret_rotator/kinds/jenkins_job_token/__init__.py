@@ -2,8 +2,9 @@
 args name, in the URL its one key holds. Its plan stages that URL with a new token in it, writes
 it to the leaf and its copies, syncs every ExternalSecret that reads them, whatever the leaf's
 activate, and activates. Only then does it set the token on the job, so no consumer's Secret
-holds a URL the job no longer takes (ruling F3); it verifies by re-reading the job. The job holds
-one token, so from the rollout until it is set the consumers' new URL does not trigger it yet."""
+holds a URL the job no longer takes (ruling F3); it verifies by asking Jenkins whether the job
+takes it, which starts no build. The job holds one token, so from the rollout until it is set the
+consumers' new URL does not trigger it yet."""
 
 from collections.abc import Mapping
 
@@ -44,7 +45,7 @@ class JenkinsJobToken:
         return (
             f"The tool puts a new remote-trigger token for Jenkins job {job_of(leaf)} in the URL "
             f"the leaf holds and {tool_part(leaf)}. Once every ExternalSecret that reads the leaf "
-            f"has synced, it sets the token on the job and re-reads the job.{confirm}"
+            f"has synced, it sets the token on the job and checks that the job takes it.{confirm}"
         )
 
     def plan(self, leaf: Target, ctx: PlanContext) -> list[Step]:

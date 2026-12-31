@@ -1,17 +1,20 @@
 """A Jenkins job's remote trigger, as much as the jenkins-job-token kind uses: the token parameter
 of a URL that triggers the job ("Trigger builds remotely", /job/<…>/build?token=…), and the
 authToken under the root of the job's config.xml, the token Jenkins checks that parameter
-against. config.xml is read and written over the core's Jenkins client; a GET of it gives the
-authToken in plain text (AaC/IoTSupport's, dumped over REST on 2026-09-30)."""
+against. config.xml is read and written over the core's Jenkins client. A GET of it gives the
+authToken encrypted, and a POST takes it in plain text, so whether a job takes a token is asked of
+Jenkins itself (takes)."""
 
 import urllib.parse
 import xml.etree.ElementTree as ET
 
-from secret_rotator.jenkins import Jenkins, job_path
+from secret_rotator.jenkins import Jenkins, JenkinsError, job_path
 
 PARAM = "token"
 AUTH_TOKEN = "authToken"
+PARAMETERS = "properties/hudson.model.ParametersDefinitionProperty"
 XML = "application/xml; charset=utf-8"
+FORM = "application/x-www-form-urlencoded"
 
 
 def _params(url: str) -> tuple[urllib.parse.SplitResult, list[str], list[int]]:
@@ -49,10 +52,14 @@ def with_token(url: str, token: str) -> str:
     return urllib.parse.urlunsplit(parts._replace(query="&".join(params)))
 
 
-def auth_token(xml: bytes) -> str | None:
-    """The token of a job's config.xml; None when it has none: remote triggering is off."""
-    found = ET.fromstring(xml).find(AUTH_TOKEN)
-    return None if found is None else found.text or None
+def has_token(xml: bytes) -> bool:
+    """Whether a job's config.xml has a token; without one, remote triggering is off."""
+    return bool(ET.fromstring(xml).findtext(AUTH_TOKEN))
+
+
+def has_parameters(xml: bytes) -> bool:
+    """Whether a job's config.xml gives it build parameters."""
+    return ET.fromstring(xml).find(PARAMETERS) is not None
 
 
 def with_auth_token(xml: bytes, token: str) -> bytes:
@@ -78,3 +85,20 @@ def config_xml(jenkins: Jenkins, job: str) -> bytes:
 
 def update_config(jenkins: Jenkins, job: str, xml: bytes) -> None:
     jenkins.call("POST", f"{job_path(job)}/config.xml", xml, XML)
+
+
+def takes(jenkins: Jenkins, job: str, token: str) -> bool:
+    """Whether the token triggers the job, of a job that has a token and no parameters: asked at
+    /buildWithParameters, where Jenkins checks the token first, then refuses the build of a job
+    without parameters, so none starts. It answers 403 to another token than the job's, whoever
+    asks, and 400 to the job's own (2.568.3: hudson.model.BuildAuthorizationToken.checkPermission,
+    jenkins.model.ParameterizedJobMixIn.doBuildWithParameters). The token goes in the body, so no
+    log of the request has it."""
+    path = f"{job_path(job)}/buildWithParameters"
+    try:
+        jenkins.call("POST", path, urllib.parse.urlencode({PARAM: token}).encode(), FORM)
+    except JenkinsError as e:
+        if e.status in (400, 403):
+            return e.status == 400
+        raise
+    raise JenkinsError(f"POST {path}: Jenkins did not refuse a build of {job} without parameters")

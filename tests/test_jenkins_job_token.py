@@ -2,15 +2,17 @@
 plans, which sync every ExternalSecret that reads the leaf and activate before the job's token is
 set, whatever the leaf's activate; the runs, which leave a URL in KV that carries the token the
 job holds; their rollbacks, which put the old token back once the consumers hold the old URL; the
-failures that stop a plan before it writes; and the URL and config.xml the kind edits."""
+failures that stop a plan before it writes; how it asks whether the job takes a token, which starts
+no build; and the URL and config.xml the kind edits."""
 
 import datetime
 import json
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
 from fake_cluster import FakeCluster, externalsecret, pod_spec, snapshot, workload
-from fake_jenkins import CREDENTIALS, IOT, TRIGGER_TOKEN, FakeJenkins, job_config
+from fake_jenkins import CREDENTIALS, IOT, PARAMETERS, TRIGGER_TOKEN, FakeJenkins, job_config
 from fixtures import edit
 from plans import NOW, Recorder, client, fake_of, lock, run_state, state_of
 from test_activation import ticking
@@ -19,7 +21,7 @@ from secret_rotator import annotate as ann
 from secret_rotator.audit import audit
 from secret_rotator.cluster import Cluster
 from secret_rotator.executor import Executor, Outcome
-from secret_rotator.jenkins import ADDR
+from secret_rotator.jenkins import ADDR, JenkinsError
 from secret_rotator.kinds.jenkins_job_token import JenkinsJobToken, trigger
 from secret_rotator.kinds.jenkins_job_token.steps import Generate, SetToken
 from secret_rotator.model import StepFailed, value_name
@@ -32,6 +34,7 @@ KEY = "trigger_url"
 ES = "iot-prd/iot-architecture-pipeline"
 ROLLED = "iot-prd/deployment/iotsupport"
 CONFIG = "/job/AaC/job/IoTSupport/config.xml"
+ASK = "/job/AaC/job/IoTSupport/buildWithParameters"
 # The URL's shape: "Trigger builds remotely" of the job (IotDeploy config/prd/values.yaml), POSTed
 # as it is by IoTSupport's ArchitecturePipelineTriggerService.
 URL = f"{ADDR}/job/AaC/job/IoTSupport/build?token={TRIGGER_TOKEN}"
@@ -75,7 +78,7 @@ class World:
         self.kind = JenkinsJobToken()
         self.posted = []  # (the token posted, the ExternalSecret's syncs, iotsupport's generation)
         self.jenkins.before_config = lambda job, xml: self.posted.append(
-            (trigger.auth_token(xml), self.cluster.syncs, self.generation())
+            (ET.fromstring(xml).findtext("authToken"), self.cluster.syncs, self.generation())
         )
 
     def url(self):
@@ -238,7 +241,7 @@ class TestThePlans:
             f"The tool puts a new remote-trigger token for Jenkins job {IOT} in the URL the leaf "
             f"holds and writes it to the leaf and activates what reads it. Once every "
             f"ExternalSecret that reads the leaf has synced, it sets the token on the job and "
-            f"re-reads the job."
+            f"checks that the job takes it."
         )
 
 
@@ -255,6 +258,7 @@ class TestTheRuns:
         assert not any(
             TRIGGER_TOKEN in text or new in text or ADDR in text for text in world.texts()
         )
+        assert world.jenkins.triggered() == []
 
     def test_the_job_s_token_is_set_only_once_the_secret_and_iotsupport_hold_the_new_url(self):
         world = World()
@@ -323,8 +327,8 @@ class TestTheRuns:
         [
             (
                 "SECRET-another-token",
-                f"Jenkins job {IOT} holds another remote-trigger token than the one {LEAF}#{KEY} "
-                f"carries: the URL does not trigger that job",
+                f"Jenkins job {IOT} does not take the token {LEAF}#{KEY} carries: the URL does "
+                f"not trigger that job",
             ),
             (
                 None,
@@ -332,7 +336,7 @@ class TestTheRuns:
             ),
         ],
     )
-    def test_a_job_that_does_not_hold_the_url_s_token_stops_the_plan_before_it_writes(
+    def test_a_job_that_does_not_take_the_url_s_token_stops_the_plan_before_it_writes(
         self, held, error
     ):
         world = World()
@@ -342,7 +346,28 @@ class TestTheRuns:
         assert world.failure().step.id == "jenkins_job_token.generate"
         assert world.failure().error == error
         assert world.url() == URL and world.config_posts() == []
+        assert world.jenkins.triggered() == []
         assert executor.abort() is Outcome.CANCELLED
+
+    def test_a_job_with_parameters_stops_the_plan_before_it_asks_which_would_start_a_build(self):
+        world = World()
+        world.jenkins.configs[IOT] = job_config(TRIGGER_TOKEN, PARAMETERS)
+        assert world.run() is Outcome.FAILED
+        assert world.failure().error == (
+            f"Jenkins job {IOT} has parameters: asking whether it takes a token would start a build"
+        )
+        assert [r[1] for r in world.jenkins.requests] == [CONFIG]
+        assert world.url() == URL and world.jenkins.triggered() == []
+
+    def test_a_jenkins_that_refuses_no_wrong_token_stops_the_plan_before_it_writes(self):
+        world = World()
+        world.jenkins.any_token = True
+        assert world.run() is Outcome.FAILED
+        assert world.failure().error == (
+            f"Jenkins does not refuse a wrong token for job {IOT}: which token the job takes "
+            f"cannot be told"
+        )
+        assert world.url() == URL and world.jenkins.triggered() == []
 
     @pytest.mark.parametrize(
         ("url", "problem"),
@@ -386,23 +411,23 @@ class TestTheSteps:
         assert generate.run(ctx) == f"a URL that carries a new token for Jenkins job {IOT}"
         assert ctx.values == staged
 
-    def test_a_set_on_a_job_that_holds_the_token_already_posts_nothing(self):
+    def test_a_set_on_a_job_that_takes_the_token_already_posts_nothing(self):
         world = World()
         set_token = SetToken(world.jenkins.jenkins(), IOT, LEAF, KEY)
-        assert set_token.run(Ctx(world.bao)) == f"Jenkins job {IOT} holds that token already"
+        assert set_token.run(Ctx(world.bao)) == f"Jenkins job {IOT} takes that token already"
         assert world.config_posts() == []
 
     def test_a_set_takes_its_token_from_the_url_kv_holds_when_it_runs(self):
         world = World()
         set_token = SetToken(world.jenkins.jenkins(), IOT, LEAF, KEY)
         world.bao.new_version(LEAF, {KEY: URL.replace(TRIGGER_TOKEN, "SECRET-new")})
-        assert set_token.run(Ctx(world.bao)) == "set; the re-read of the job holds it"
+        assert set_token.run(Ctx(world.bao)) == "set; the job takes it"
         assert world.jenkins.auth_token(IOT) == "SECRET-new"
         world.bao.new_version(LEAF, {KEY: URL})
         set_token.run(Ctx(world.bao))
         assert world.jenkins.auth_token(IOT) == TRIGGER_TOKEN
 
-    def test_a_set_whose_re_read_lacks_the_token_fails(self):
+    def test_a_set_after_which_the_job_does_not_take_the_token_fails(self):
         world = World()
         world.bao.new_version(LEAF, {KEY: URL.replace(TRIGGER_TOKEN, "SECRET-new")})
         stored = world.jenkins.configs[IOT]
@@ -418,7 +443,7 @@ class TestTheSteps:
         with pytest.raises(StepFailed) as e:
             set_token.run(Ctx(world.bao))
         assert str(e.value) == (
-            f"the re-read of Jenkins job {IOT} does not hold the token {LEAF}#{KEY} carries"
+            f"Jenkins job {IOT} does not take the token {LEAF}#{KEY} carries, set just before"
         )
 
     def test_a_leaf_without_the_key_cannot_be_read(self):
@@ -426,6 +451,36 @@ class TestTheSteps:
         world.bao.new_version(LEAF, {"other": "x"})
         with pytest.raises(StepFailed, match=f"^{LEAF}#{KEY} cannot be read$"):
             SetToken(world.jenkins.jenkins(), IOT, LEAF, KEY).run(Ctx(world.bao))
+
+
+class TestTheQuestion:
+    def test_jenkins_tells_the_job_s_token_from_another_and_starts_no_build(self):
+        jenkins = FakeJenkins()
+        asking = jenkins.jenkins()
+        asking.authenticate(CREDENTIALS["user"], CREDENTIALS["token"])
+        assert trigger.takes(asking, IOT, TRIGGER_TOKEN)
+        assert not trigger.takes(asking, IOT, "SECRET-another-token")
+        assert jenkins.triggered() == []
+        assert [r[:3] for r in jenkins.requests] == [("POST", ASK, {})] * 2
+
+    def test_an_answer_that_is_neither_is_raised(self):
+        jenkins = FakeJenkins()
+        asking = jenkins.jenkins()
+        asking.authenticate(CREDENTIALS["user"], CREDENTIALS["token"])
+        jenkins.refused["POST", ASK] = 502
+        with pytest.raises(JenkinsError, match=f"^POST {ASK}: HTTP 502$"):
+            trigger.takes(asking, IOT, TRIGGER_TOKEN)
+        jenkins.refused.clear()
+        jenkins.configs[IOT] = job_config(TRIGGER_TOKEN, PARAMETERS)
+        with pytest.raises(JenkinsError, match="did not refuse a build of AaC/IoTSupport"):
+            trigger.takes(asking, IOT, TRIGGER_TOKEN)
+
+    def test_a_job_s_config_gives_its_token_encrypted(self):
+        world = World()
+        asking = world.jenkins.jenkins()
+        asking.authenticate(CREDENTIALS["user"], CREDENTIALS["token"])
+        xml = trigger.config_xml(asking, IOT)
+        assert trigger.has_token(xml) and TRIGGER_TOKEN.encode() not in xml
 
 
 class TestTheTrigger:
@@ -439,15 +494,19 @@ class TestTheTrigger:
         assert trigger.token_of(url) == "a/b"
         assert trigger.with_token(url, "c/d") == "https://jenkins.example/job/C/build?to%6Ben=c%2Fd"
 
-    def test_the_job_s_token_is_the_authtoken_under_its_root(self):
-        xml = job_config("SECRET-t")
-        assert trigger.auth_token(xml) == "SECRET-t"
-        assert trigger.auth_token(job_config(None)) is None
-        assert trigger.auth_token(b"<project><x><authToken>no</authToken></x></project>") is None
+    def test_a_job_has_a_token_when_an_authtoken_under_its_root_has_one(self):
+        assert trigger.has_token(job_config("SECRET-t"))
+        assert not trigger.has_token(job_config(None))
+        assert not trigger.has_token(job_config(""))
+        assert not trigger.has_token(b"<project><x><authToken>no</authToken></x></project>")
+
+    def test_a_job_has_parameters_when_its_properties_define_them(self):
+        assert trigger.has_parameters(job_config("SECRET-t", PARAMETERS))
+        assert not trigger.has_parameters(job_config("SECRET-t"))
 
     def test_a_new_authtoken_leaves_the_rest_of_the_config_as_it_was(self):
         xml = job_config("SECRET-old")
         changed = trigger.with_auth_token(xml, "SECRET-new&<")
-        assert trigger.auth_token(changed) == "SECRET-new&<"
+        assert ET.fromstring(changed).findtext("authToken") == "SECRET-new&<"
         assert trigger.but_token(changed) == trigger.but_token(xml)
         assert trigger.but_token(changed) != trigger.but_token(job_config(None))

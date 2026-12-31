@@ -2,9 +2,9 @@
 queue and builds, the credentials of the system store's global domain, whose config.xml it gives
 with every secret redacted, the admin account's API tokens, which its security page lists as
 Jenkins 2.568.3 does and each of which authenticates a request as the user it is taken for, and
-the config.xml of AaC/IoTSupport, which it gives as stored and stores as posted, re-serialized. A
-queued build starts and ends once the fake clock, which the client's sleep advances, has passed
-its lag."""
+AaC/IoTSupport with its remote-trigger token and its config.xml, which it gives with that token
+encrypted and stores as posted, re-serialized. A queued build starts and ends once the fake clock,
+which the client's sleep advances, has passed its lag."""
 
 import base64
 import datetime
@@ -102,6 +102,7 @@ JOB_CONFIG = """<?xml version='1.1' encoding='UTF-8'?>
     <org.jenkinsci.plugins.workflow.job.properties.DisableConcurrentBuildsJobProperty>
       <abortPrevious>true</abortPrevious>
     </org.jenkinsci.plugins.workflow.job.properties.DisableConcurrentBuildsJobProperty>
+    {parameters}
   </properties>
   <definition class="org.jenkinsci.plugins.workflow.cps.CpsScmFlowDefinition">
     <scm class="hudson.plugins.git.GitSCM" plugin="git@5.10.1">
@@ -121,10 +122,29 @@ JOB_CONFIG = """<?xml version='1.1' encoding='UTF-8'?>
 </flow-definition>"""
 
 
-def job_config(token):
+PARAMETERS = """<hudson.model.ParametersDefinitionProperty>
+      <parameterDefinitions>
+        <hudson.model.StringParameterDefinition><name>P</name></hudson.model.StringParameterDefinition>
+      </parameterDefinitions>
+    </hudson.model.ParametersDefinitionProperty>"""
+
+
+def job_config(token, parameters=""):
     """AaC/IoTSupport's config.xml with that remote-trigger token; None: with none."""
     auth_token = "" if token is None else f"<authToken>{token}</authToken>"
-    return JOB_CONFIG.format(auth_token=auth_token).encode()
+    return JOB_CONFIG.format(auth_token=auth_token, parameters=parameters).encode()
+
+
+def encrypted(token):
+    """The token as Jenkins gives a hudson.util.Secret: never the token itself."""
+    return "{" + base64.b64encode(f"encrypted {token}".encode()).decode() + "}"
+
+
+def decrypted(text):
+    """What Jenkins stores for a posted secret: the token of one it encrypted, else the text."""
+    if not text.startswith("{"):
+        return text
+    return base64.b64decode(text[1:-1]).decode().removeprefix("encrypted ")
 
 
 USERNAME = """<com.cloudbees.plugins.credentials.impl.UsernameCredentialsImpl>
@@ -186,7 +206,9 @@ class FakeJenkins:
         self.add_token("secret-rotator", TOKEN)
         self.before_revoke = None  # called with the uuid before each revoke
         self.page = security_page  # renders the security page from the tokens
-        self.configs = {IOT: job_config(TRIGGER_TOKEN)}  # job -> its config.xml
+        # job -> its config.xml, which holds the job's remote-trigger token in plain text here
+        self.configs = {IOT: job_config(TRIGGER_TOKEN)}
+        self.any_token = False  # whether it takes any remote-trigger token of the admin account
         self.before_config = None  # called with the job and the posted XML before a config POST
         self.mangle = set()  # credential ids and jobs whose description a POST changes
         self.requests = []  # (method, path, query, body)
@@ -263,6 +285,9 @@ class FakeJenkins:
             return self.config(self.job_of(found[1]), method, req)
         if found := re.fullmatch(r"((?:/job/[^/]+)+)/(build|buildWithParameters)", path):
             assert method == "POST"
+            if self.job_of(found[1]) in self.configs:
+                form = req.get_header("Content-type") == FORM and body or ""
+                return self.remote(self.job_of(found[1]), found[2], query, form)
             return self.trigger(self.job_of(found[1]), found[2], query)
         if found := re.fullmatch(r"/queue/item/(\d+)/api/json", path):
             return self.queue_item(int(found[1]))
@@ -299,6 +324,21 @@ class FakeJenkins:
     @staticmethod
     def job_of(path):
         return "/".join(urllib.parse.unquote(part) for part in path.split("/job/")[1:])
+
+    def remote(self, job, how, query, form):
+        """A build of a job with a config.xml, asked for by the admin account, as Jenkins 2.568.3
+        answers it: another token than the job's is refused, whoever asks; then
+        /buildWithParameters of a job without parameters; anything else queues a build."""
+        given = (query | dict(urllib.parse.parse_qsl(form))).get("token")
+        held = self.auth_token(job)
+        if held and given is not None and given != held and not self.any_token:
+            return self.error(403)
+        parameters = b"ParametersDefinitionProperty" in self.configs[job]
+        if how == "buildWithParameters" and not parameters:
+            return self.error(400)
+        number = len(self.items) + 1
+        self.items[number] = {"job": job, "params": {}, "queued": self.now, "number": None}
+        return FakeResponse(201, b"", {"Location": f"{ADDR}/queue/item/{number}/"})
 
     def trigger(self, job, how, params):
         if job not in self.jobs:
@@ -364,13 +404,18 @@ class FakeJenkins:
         if stored is None:
             return self.error(404)
         if method == "GET":
-            return FakeResponse(200, stored)
+            shown = ET.fromstring(stored)
+            for found in shown.findall("authToken"):
+                found.text = encrypted(found.text) if found.text else found.text
+            return FakeResponse(200, ET.tostring(shown, encoding="utf-8"))
         assert method == "POST" and req.get_header("Content-type").startswith("application/xml")
         if self.before_config:
             self.before_config(job, req.data)
         posted = ET.fromstring(req.data)
         if posted.tag != ET.fromstring(stored).tag:
             return self.error(400)
+        for found in posted.findall("authToken"):
+            found.text = decrypted(found.text) if found.text else found.text
         if job in self.mangle:
             posted.find("description").text = "changed by someone else"
         ET.indent(posted)
