@@ -9,11 +9,24 @@ from importlib.metadata import EntryPoint
 
 import pytest
 from fixtures import annotated, compliant_store, edit, fields_of, set_activate
-from plans import COPY, LEAF, NOW, Recorder, client, fake_of, lock, run_state, state_of
+from plans import (
+    COPY,
+    LEAF,
+    NOW,
+    Recorder,
+    client,
+    fake_of,
+    flight_of,
+    lock,
+    lose_answer,
+    put_state,
+    run_state,
+    state_of,
+)
 
 from secret_rotator import registry
 from secret_rotator.audit import Leaf, audit
-from secret_rotator.contract import MARKER_VALUE
+from secret_rotator.contract import MARKER_VALUE, STATE_LEAF
 from secret_rotator.executor import Abandon, Executor, Outcome
 from secret_rotator.kinds.approle import AppRole
 from secret_rotator.kinds.cephx import Cephx
@@ -573,6 +586,31 @@ class TestExternal:
         assert e.abort_blocker() is None
         assert e.abort() is Outcome.CANCELLED
         assert state_of(bao, LEAF).stamps == {}
+
+    @pytest.mark.parametrize(
+        "write", [("PATCH", f"kv/metadata/{LEAF}"), ("POST", f"kv/data/{STATE_LEAF}")]
+    )
+    def test_an_abort_takes_back_a_stamp_that_landed_though_nothing_else_changed(self, write):
+        store = self.store()
+        edit(store[LEAF].meta, "token", expires_at="2026-10-20")
+        bao = fake_of(store)
+        put_state(bao, LEAF, stamps={"token": "2025-10-05"})
+        lose_answer(bao, *write)
+        e = Executor(
+            client(bao),
+            plan_for(LEAF, "external", ["token"], store),
+            Recorder({}),
+            lock(bao),
+            state=run_state(bao),
+            dry_run=False,
+            clock=lambda: NOW,
+        )
+        assert e.run() is Outcome.FAILED
+        assert "expires_at" not in fields_of(bao.meta(LEAF), "token")
+        assert e.abort() is Outcome.ROLLED_BACK
+        assert bao.meta(LEAF) == store[LEAF].meta and flight_of(bao, LEAF) is None
+        state = state_of(bao, LEAF)
+        assert state.stamps == {"token": "2025-10-05"} and state.status == "failed"
 
     def test_it_takes_no_args(self):
         store = self.store()

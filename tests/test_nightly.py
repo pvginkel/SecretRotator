@@ -29,6 +29,7 @@ from plans import (
     fake,
     flight_of,
     left_up_of,
+    lose_answer,
     put_left_up,
     put_state,
     state_of,
@@ -476,6 +477,29 @@ class TestFailure:
         assert len(journal) > runs and state_of(night.bao, LEAF).failed_nights == 1
         assert state_of(night.bao, LEAF).held_by is None
         assert night.card()["idReadable"] == "ANS-102"
+
+    @pytest.mark.parametrize("nights", [0, 2])
+    def test_a_stamp_that_landed_without_its_answer_is_taken_back_and_the_night_counts(
+        self, nights
+    ):
+        bao = world(due=(LEAF,))
+        edit(bao.meta(LEAF), "token", expires_at="2026-10-20")
+        put_state(bao, LEAF, stamps={"token": "2026-09-01"}, failed_nights=nights)
+        meta = dict(bao.meta(LEAF))
+        lose_answer(bao, "POST", f"kv/data/{STATE_LEAF}")
+        night = Night(bao)
+        assert night() == 0
+        assert "failed at stamp token" in night.telegram.messages[0]
+        assert "rolled back" in night.telegram.messages[-1]
+        assert flight_of(bao, LEAF) is None and bao.meta(LEAF) == meta
+        assert bao.data(LEAF)["token"] == f"SECRET-{LEAF}-token"
+        state = state_of(bao, LEAF)
+        assert state.stamps == {"token": "2026-09-01"} and state.status == "failed"
+        assert state.failed_nights == nights + 1
+        assert state.held_by == ("ANS-101" if nights else None)
+        night(now=NOW + DAY)
+        rotated = {"token": "2026-09-01" if nights else (TODAY + DAY).isoformat()}
+        assert state_of(bao, LEAF).stamps == rotated  # due again, but for the one that waits
 
     def test_a_plan_that_cannot_be_built_goes_on_the_card(self):
         bao = world(due=(LEAF,))

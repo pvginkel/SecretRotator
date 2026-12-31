@@ -1,7 +1,9 @@
 """The executor (design §4.5): a plan runs under the lock, its place kept in its staging leaf and
 its outcome in the run state; a failure stops it, Retry and a new process resume it, Abort rolls
-it back or cancels it, a front end stops it from another thread, and a dry run touches nothing."""
+it back or cancels it, also after a stamp that failed, a front end stops it from another thread, and
+a dry run touches nothing."""
 
+import dataclasses
 import datetime
 import time
 
@@ -24,6 +26,7 @@ from plans import (
     fake,
     flight_of,
     lock,
+    lose_answer,
     plan_of,
     put_flight,
     put_state,
@@ -44,6 +47,7 @@ from secret_rotator.executor import (
 from secret_rotator.kvsteps import URLSAFE
 from secret_rotator.lock import Lock, LockHeld
 from secret_rotator.model import Action, Skipped, Step, StepFailed
+from secret_rotator.openbao import OpenBaoError
 from secret_rotator.schedule import schedule
 from secret_rotator.staging import NOT_LANDED, InFlight, staging_leaf
 from secret_rotator.state import LeafState
@@ -55,7 +59,7 @@ TRELLO_MANUAL = {"leaf": TRELLO, "of": "manual", "keys": ("api-key",)}
 TRELLO_STAGING = staging_leaf("manual", TRELLO)
 
 
-def executor(bao, plan, renderer, *, dry_run=False):
+def executor(bao, plan, renderer, *, dry_run=False, now=NOW):
     return Executor(
         client(bao),
         plan,
@@ -63,7 +67,7 @@ def executor(bao, plan, renderer, *, dry_run=False):
         lock(bao),
         state=run_state(bao),
         dry_run=dry_run,
-        clock=lambda: NOW,
+        clock=lambda: now,
     )
 
 
@@ -606,6 +610,125 @@ class TestAbort:
         assert e.rollback() == [] and e.abort_blocker() is None
         assert e.abort() is Outcome.CANCELLED
         assert bao.meta(LEAF) == fake().meta(LEAF) and state_of(bao, LEAF) == LeafState()
+
+
+class TestAStampThatFailed:
+    """A plan rolled back after its stamp failed leaves the leaf as if the stamp had never run, but
+    for the failure (design §3.2)."""
+
+    FOUND = LeafState(
+        stamps={"token": "2026-09-15"},
+        status="ok",
+        last_run="2026-09-15T04:30:00+00:00",
+        consumers=("app-prd/externalsecret/app-token",),
+        failed_nights=2,
+    )
+    EXPIRY = ("PATCH", f"kv/metadata/{LEAF}")
+    STATE = ("POST", f"kv/data/{STATE_LEAF}")
+    HOW = pytest.mark.parametrize(
+        ("write", "lands"),
+        [(EXPIRY, True), (EXPIRY, False), (STATE, True), (STATE, False)],
+        ids=["expiry-landed", "expiry-lost", "state-landed", "state-lost"],
+    )
+
+    def world(self):
+        """The leaf, its key at the end of its interval and with an expiry the stamp clears."""
+        bao = fake()
+        edit(bao.meta(LEAF), "token", expires_at="2026-10-20")
+        put_state(bao, LEAF, **dataclasses.asdict(self.FOUND))
+        return bao, dict(bao.meta(LEAF))
+
+    def untouched(self, bao, meta, day):
+        """The leaf is as the stamp found it, with that day's failure, and due as before."""
+        assert flight_of(bao, LEAF) is None and bao.data(LEAF)["token"] == OLD
+        assert bao.meta(LEAF) == meta
+        state = state_of(bao, LEAF)
+        assert state.last_error and state.last_run == day.isoformat(timespec="seconds")
+        assert (
+            dataclasses.replace(state, status="ok", last_run=self.FOUND.last_run, last_error=None)
+            == self.FOUND
+        )
+        assert state.status == "failed" and due_at(bao) == datetime.date(2026, 9, 29)
+
+    @HOW
+    def test_abort_puts_back_what_it_found(self, write, lands):
+        bao, meta = self.world()
+        lose_answer(bao, *write, lands=lands)
+        e = executor(bao, plan_of(), Recorder())
+        assert e.run() is Outcome.FAILED
+        assert (bao.meta(LEAF) == meta) is (write == self.EXPIRY and not lands)
+        assert [(step.id, action) for step, action in e.rollback()] == [
+            ("kv.stamp", Action.UNDO),
+            ("kv.copy:iac/copy#token", Action.UNDO),
+            ("kv.write", Action.UNDO),
+        ]
+        assert e.abort() is Outcome.ROLLED_BACK
+        self.untouched(bao, meta, NOW)
+
+    @HOW
+    def test_so_does_one_after_a_retry_in_a_later_process_the_next_day(self, write, lands):
+        bao, meta = self.world()
+        later = NOW + datetime.timedelta(days=1)
+        lose_answer(bao, *write, lands=lands)
+        assert run(bao, plan_of())[0] is Outcome.FAILED
+        lose_answer(bao, *self.STATE)
+        assert executor(bao, plan_of(), Recorder(), now=later).run() is Outcome.FAILED
+        assert state_of(bao, LEAF).stamps == {"token": "2026-10-06"}
+        assert executor(bao, plan_of(), Recorder(), now=later).abort() is Outcome.ROLLED_BACK
+        self.untouched(bao, meta, later)
+
+    def test_a_stamp_whose_first_write_was_refused_is_no_step_of_the_rollback(self):
+        bao, meta = self.world()
+        bao.refuse[self.EXPIRY] = 403
+        e = executor(bao, plan_of(), Recorder())
+        assert e.run() is Outcome.FAILED
+        assert [step.id for step, _ in e.rollback()] == ["kv.copy:iac/copy#token", "kv.write"]
+        assert e.abort() is Outcome.ROLLED_BACK
+        self.untouched(bao, meta, NOW)
+
+    def test_a_run_state_that_refuses_every_write_does_not_stop_the_rollback(self):
+        bao, meta = self.world()
+        bao.refuse[self.STATE] = 403
+        e = executor(bao, plan_of(), Recorder())
+        assert e.run() is Outcome.FAILED
+        assert bao.meta(LEAF) != meta
+        assert e.abort() is Outcome.ROLLED_BACK
+        assert bao.meta(LEAF) == meta and state_of(bao, LEAF) == self.FOUND
+
+    def test_one_left_in_flight_by_a_crash_after_its_stamp_landed_is_taken_back_whole_too(self):
+        bao, meta = self.world()
+        gone = ("DELETE", f"kv/metadata/{STAGING}")
+        bao.broken[gone] = TimeoutError("timed out")
+        with pytest.raises(OpenBaoError):
+            run(bao, plan_of())
+        assert state_of(bao, LEAF).stamps == {"token": "2026-10-05"}
+        del bao.broken[gone]
+        e = executor(bao, plan_of(), Recorder())
+        assert e.load() is Stand.IN_FLIGHT
+        assert e.abort() is Outcome.ROLLED_BACK
+        assert bao.data(LEAF)["token"] == OLD
+        assert bao.meta(LEAF) == meta and state_of(bao, LEAF) == self.FOUND
+
+    def test_an_undo_that_fails_stops_the_rollback_and_retry_continues_it(self):
+        bao, meta = self.world()
+        lose_answer(bao, *self.STATE)
+        e = executor(bao, plan_of(), Recorder())
+        assert e.run() is Outcome.FAILED
+        bao.refuse[self.EXPIRY] = 403
+        assert e.abort() is Outcome.ROLLBACK_FAILED
+        assert e.failure.step.id == "kv.stamp" and bao.data(LEAF)["token"] != OLD
+        bao.refuse.clear()
+        assert executor(bao, plan_of(), Recorder()).run() is Outcome.ROLLED_BACK
+        self.untouched(bao, meta, NOW)
+
+    def test_a_plan_rolled_back_before_its_stamp_leaves_all_of_it_untouched(self):
+        bao, meta = self.world()
+        e = executor(bao, plan_of(Tool("activate", Journal(), fail=1)), Recorder())
+        assert e.run() is Outcome.FAILED
+        assert "kv.stamp" not in [step.id for step, _ in e.rollback()]
+        assert e.abort() is Outcome.ROLLED_BACK
+        self.untouched(bao, meta, NOW)
+        assert not writes_to(bao, f"kv/metadata/{LEAF}")
 
 
 class StopsAsItEnds(Step):

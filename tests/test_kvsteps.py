@@ -2,13 +2,15 @@
 as KV v2 patches with read-back and an undo to the version they started from; whether a plan's
 kv.write may have landed (unwritten); and kv.stamp's one check-and-set write of the run state with
 ISO-dated per-key stamps, after each key's expires_at written from what its plan staged, or
-cleared."""
+cleared, and its undo to what its first run found."""
 
+import dataclasses
+import datetime
 import urllib.error
 
 import pytest
 from fixtures import edit, fields_of
-from plans import COPY, LEAF, NOW, client, fake, put_state, run_state, state_of
+from plans import COPY, LEAF, NOW, client, fake, lose_answer, put_state, run_state, state_of
 
 from secret_rotator.contract import STATE_LEAF
 from secret_rotator.kvsteps import (
@@ -281,7 +283,7 @@ class TestKvStamp:
         bao = fake()
         put_state(bao, TRELLO, stamps={"token": "2026-01-01"}, status="failed")
         step = KvStamp(TRELLO, ("bearer-token",))
-        assert step.silent and not step.mutates and step.undo is None
+        assert step.silent and step.mutates
         step.run(Ctx(bao))
         (write,) = bao.writes()
         assert write[:2] == ("POST", f"kv/data/{STATE_LEAF}")
@@ -385,3 +387,201 @@ class TestKvStamp:
         with pytest.raises(StepFailed, match=f"no leaf {TRELLO}: it is gone from the store"):
             KvStamp(TRELLO, ("bearer-token",)).run(Ctx(bao))
         assert state_of(bao, TRELLO) == LeafState()
+
+
+class TestKvStampUndo:
+    """What a stamp wrote taken back, to what its first run found."""
+
+    STATE = ("POST", f"kv/data/{STATE_LEAF}")
+    ENTRY = ("PATCH", f"kv/metadata/{YOUTRACK}")
+    FOUND = LeafState(
+        stamps={"admin-token": "2026-09-21", "other": "2026-09-01"},
+        status="ok",
+        last_run="2026-09-21T04:30:00+00:00",
+        consumers=("yt/externalsecret/old",),
+        failed_nights=2,
+    )
+
+    def world(self, found=FOUND):
+        """The leaf as the stamp finds it, its key expiring 2027-01-31, and a context with the new
+        expiry staged."""
+        bao = fake()
+        put_state(bao, YOUTRACK, **dataclasses.asdict(found))
+        return bao, Ctx(bao, **{expiry_name("admin-token"): "2027-06-30"})
+
+    def step(self):
+        return KvStamp(YOUTRACK, ("admin-token",), ("yt/externalsecret/new",))
+
+    def fails(self, bao, ctx, landed):
+        """The stamp's failure, recorded as the executor records it."""
+        with pytest.raises((StepFailed, OpenBaoError)) as e:
+            self.step().run(ctx)
+        assert getattr(e.value, "landed", True) is landed
+        put_state(bao, YOUTRACK, status="failed", last_error="it", last_run="tonight")
+
+    def test_it_puts_back_the_expiry_the_stamp_the_consumers_and_the_backoff(self):
+        bao, ctx = self.world()
+        meta = dict(bao.meta(YOUTRACK))
+        self.step().run(ctx)
+        stamped = state_of(bao, YOUTRACK)
+        assert stamped.consumers == ("yt/externalsecret/new",) and stamped.failed_nights == 0
+        assert self.step().undo(ctx) == "what the stamp found is back"
+        assert bao.meta(YOUTRACK) == meta and state_of(bao, YOUTRACK) == self.FOUND
+
+    def test_it_takes_away_an_expiry_and_a_stamp_that_were_not_there(self):
+        bao = fake()
+        meta = dict(bao.meta(TRELLO))
+        step = KvStamp(TRELLO, ("bearer-token", "token"))
+        ctx = Ctx(bao, **{expiry_name("bearer-token"): "2027-01-03"})
+        step.run(ctx)
+        step.undo(ctx)
+        assert bao.meta(TRELLO) == meta and state_of(bao, TRELLO) == LeafState()
+
+    def test_it_puts_back_an_expiry_the_stamp_cleared(self):
+        bao, ctx = self.world()
+        meta = dict(bao.meta(YOUTRACK))
+        ctx.values.clear()
+        self.step().run(ctx)
+        assert "expires_at" not in fields_of(bao.meta(YOUTRACK), "admin-token")
+        self.step().undo(ctx)
+        assert bao.meta(YOUTRACK) == meta
+
+    def test_a_retry_on_a_later_day_does_not_take_the_half_for_what_it_found(self):
+        bao, ctx = self.world()
+        meta = dict(bao.meta(YOUTRACK))
+        lose_answer(bao, *self.STATE)
+        self.fails(bao, ctx, landed=True)
+        ctx.now = NOW + datetime.timedelta(days=1)
+        lose_answer(bao, *self.STATE)
+        self.fails(bao, ctx, landed=True)
+        assert state_of(bao, YOUTRACK).stamps["admin-token"] == "2026-10-06"
+        self.step().undo(ctx)
+        assert bao.meta(YOUTRACK) == meta
+        assert state_of(bao, YOUTRACK) == dataclasses.replace(
+            self.FOUND, status="failed", last_error="it", last_run="tonight"
+        )
+
+    def test_what_it_finds_is_staged_before_it_writes(self):
+        bao, ctx = self.world()
+        at_stage = []
+        stage = ctx.stage
+        ctx.stage = lambda name, value: (at_stage.append(bao.writes()), stage(name, value))
+        self.step().run(ctx)
+        assert at_stage == [[]] and len(bao.writes()) == 2
+
+    def test_what_others_changed_since_stays_as_it_is(self):
+        bao, ctx = self.world()
+        self.step().run(ctx)
+        edit(bao.meta(YOUTRACK), "admin-token", notes="changed since", interval="30d")
+        put_state(bao, YOUTRACK, stamps={"other": "2026-10-04"})
+        self.step().undo(ctx)
+        fields = fields_of(bao.meta(YOUTRACK), "admin-token")
+        assert (fields["notes"], fields["interval"]) == ("changed since", "30d")
+        assert fields["expires_at"] == "2027-01-31"
+        stamps = {"admin-token": "2026-09-21", "other": "2026-10-04"}
+        assert state_of(bao, YOUTRACK).stamps == stamps
+
+    def test_an_entry_gone_since_is_left_gone(self):
+        bao, ctx = self.world()
+        self.step().run(ctx)
+        del bao.meta(YOUTRACK)["rotation_admin-token"]
+        meta = dict(bao.meta(YOUTRACK))
+        self.step().undo(ctx)
+        assert bao.meta(YOUTRACK) == meta
+        assert state_of(bao, YOUTRACK).stamps == self.FOUND.stamps
+
+    def test_before_the_stamp_ran_there_is_nothing_to_put_back(self):
+        bao, ctx = self.world()
+        assert self.step().undo(ctx) == "nothing was stamped"
+        assert bao.writes() == []
+
+    def test_where_no_write_landed_it_writes_nothing(self):
+        # A store that refuses the stamp's writes refuses the undo's too.
+        bao, ctx = self.world()
+        bao.broken[self.ENTRY] = TimeoutError("timed out")
+        self.fails(bao, ctx, landed=True)
+        bao.broken[self.STATE] = TimeoutError("timed out")
+        writes = len(bao.writes())
+        assert self.step().undo(ctx) == "holds what the stamp found"
+        assert len(bao.writes()) == writes
+
+    def test_where_the_expiry_alone_landed_it_puts_that_back_alone(self):
+        bao, ctx = self.world()
+        meta = dict(bao.meta(YOUTRACK))
+        bao.refuse[self.STATE] = 403  # and stays refused
+        self.fails(bao, ctx, landed=True)
+        assert fields_of(bao.meta(YOUTRACK), "admin-token")["expires_at"] == "2027-06-30"
+        assert self.step().undo(ctx) == "what the stamp found is back"
+        assert bao.meta(YOUTRACK) == meta
+
+    def test_a_second_undo_changes_nothing(self):
+        bao, ctx = self.world()
+        self.step().run(ctx)
+        self.step().undo(ctx)
+        put_state(bao, YOUTRACK, failed_nights=3, held_by="ANS-9")
+        writes = len(bao.writes())
+        assert self.step().undo(ctx) == "holds what the stamp found"
+        assert len(bao.writes()) == writes
+
+    @pytest.mark.parametrize("landed", [True, False])
+    @pytest.mark.parametrize("since", [0, 1])
+    def test_a_night_counted_before_the_undo_got_through_counts_on(self, landed, since):
+        bao, ctx = self.world()
+        if landed:
+            lose_answer(bao, *self.STATE)
+        else:
+            bao.broken[self.STATE] = TimeoutError("timed out")
+        self.fails(bao, ctx, landed=True)
+        bao.broken.clear()
+        put_state(bao, YOUTRACK, failed_nights=(0 if landed else 2) + since)
+        self.step().undo(ctx)
+        assert state_of(bao, YOUTRACK).failed_nights == 2 + since
+
+    def test_the_card_a_leaf_waits_on_comes_back(self):
+        bao, ctx = self.world(dataclasses.replace(self.FOUND, failed_nights=3, held_by="ANS-9"))
+        self.step().run(ctx)
+        self.step().undo(ctx)
+        state = state_of(bao, YOUTRACK)
+        assert (state.failed_nights, state.held_by) == (3, "ANS-9")
+
+    @pytest.mark.parametrize("status", ["failed", "manual-due", None])
+    def test_its_ok_goes_where_no_failure_was_recorded_over_it(self, status):
+        found = dataclasses.replace(self.FOUND, status=status, last_error="before")
+        bao, ctx = self.world(found)
+        self.step().run(ctx)
+        assert state_of(bao, YOUTRACK).status == "ok"
+        self.step().undo(ctx)
+        assert state_of(bao, YOUTRACK) == found
+
+    @pytest.mark.parametrize(
+        "at, how",
+        [
+            (("GET", f"kv/metadata/{YOUTRACK}"), "refused"),
+            (("GET", f"kv/metadata/{YOUTRACK}"), "broken"),
+            (("GET", f"kv/data/{STATE_LEAF}"), "broken"),
+            (ENTRY, "refused"),
+        ],
+    )
+    def test_a_failure_before_a_write_that_may_have_landed_reports_it_did_not_land(self, at, how):
+        bao, ctx = self.world()
+        if how == "refused":
+            bao.refuse[at] = 403
+        else:
+            bao.broken[at] = TimeoutError("timed out")
+        self.fails(bao, ctx, landed=False)
+
+    def test_so_does_the_run_state_s_write_refused_where_no_expiry_was_written(self):
+        bao, ctx = self.world()
+        ctx.values[expiry_name("admin-token")] = "2027-01-31"  # the entry's own
+        bao.refuse[self.STATE] = 403
+        self.fails(bao, ctx, landed=False)
+
+    def test_a_write_whose_outcome_is_not_known_counts_as_landed(self):
+        for at in (self.ENTRY, self.STATE):
+            for status in (None, 500):
+                bao, ctx = self.world()
+                if status is None:
+                    bao.broken[at] = TimeoutError("timed out")
+                else:
+                    bao.refuse[at] = status
+                self.fails(bao, ctx, landed=True)

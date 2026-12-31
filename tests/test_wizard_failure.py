@@ -5,7 +5,7 @@ failed rollback; a plan left in flight, resumed or aborted; an earlier session's
 while a tool step runs. The app runs headless, each plan run by the real executor against the fake
 OpenBao, its tool steps the test double's, which fail on cues from test code (A3)."""
 
-from plans import LEAF, fake, flight_of, put_flight, put_state, state_of
+from plans import LEAF, fake, flight_of, lose_answer, put_flight, put_state, state_of
 from sim import REVOKED, Cue, Held, again
 from sim import vendor as vendor_rotation
 from test_listing import PAT, SEAL, listing
@@ -326,6 +326,31 @@ async def test_an_external_box_s_failed_stamp_shows_on_it_and_abort_cancels_it()
         await until(pilot, lambda: phase(app, SEAL_ID) is Phase.DUE)
         assert labels(app, SEAL_ID) == ["Done"] and SEAL_ID in app.order
     assert flight_of(bao, SEAL) is None
+
+
+async def test_abort_takes_an_external_box_s_stamp_back_where_it_landed_without_its_answer():
+    bao = world()
+    lose_answer(bao, "POST", f"kv/data/{STATE_LEAF}")
+    before = state_of(bao, SEAL)
+    app = app_of(bao)
+    app.linger = 1.0  # long enough to see `rolled back`
+    async with app.run_test(size=SIZE) as pilot:
+        await select(pilot, app, SEAL_ID)
+        await go(pilot, app)  # Done
+        await until(pilot, lambda: phase(app, SEAL_ID) is Phase.FAILED and in_box(app))
+        assert state_of(bao, SEAL).stamps != before.stamps
+        await abort(pilot, app)
+        assert app.screen.question == "Abort and roll back 1 step?"
+        await pilot.press("y")
+        await until(pilot, lambda: phase(app, SEAL_ID) is Phase.ROLLED_BACK)
+        assert instruction(app, SEAL_ID) == ROLLING_BACK
+        assert rows(app, SEAL_ID)[0].startswith("✓ undo: stamp seal-key")
+        await until(pilot, lambda: phase(app, SEAL_ID) is Phase.DUE)
+        assert labels(app, SEAL_ID) == ["Done"] and SEAL_ID in app.order
+        assert instruction(app, SEAL_ID).startswith("Rotate seal-key outside the tool")
+    assert flight_of(bao, SEAL) is None
+    state = state_of(bao, SEAL)
+    assert state.stamps == before.stamps and state.status == "failed"
 
 
 # --- Abort ----------------------------------------------------------------------------

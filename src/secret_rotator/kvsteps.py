@@ -3,12 +3,20 @@ kv.copy and kv.stamp; and the marker text a kind with marker leaves rewrites. No
 they report carries a value."""
 
 import contextlib
+import json
 import secrets
 import string
 from collections.abc import Mapping
 
 from secret_rotator.contract import MARKER_VALUE, dump_entry, entry_name, load_entry
-from secret_rotator.model import Context, Step, StepFailed, expiry_name, value_name
+from secret_rotator.model import (
+    Context,
+    Step,
+    StepFailed,
+    expiry_name,
+    not_landed,
+    value_name,
+)
 from secret_rotator.openbao import OpenBaoError, Version
 from secret_rotator.state import LeafState
 
@@ -170,16 +178,50 @@ class KvCopy(KvPatch):
         )
 
 
+FOUND = "kv.stamp:found"  # the staging name of what the first run of a plan's kv.stamp found
+
+
+def _expiries(meta: Mapping[str, str], keys: tuple[str, ...]) -> dict[str, str | None]:
+    """The expires_at of each key the metadata has an entry for; None: the entry has none."""
+    return {
+        key: load_entry(meta[name]).get("expires_at")
+        for key in keys
+        if (name := entry_name(key)) in meta
+    }
+
+
+def _expiry_patch(meta: Mapping[str, str], expiries: Mapping[str, str | None]) -> dict[str, str]:
+    """The metadata patch that gives each key's entry its expires_at, None for none, and keeps the
+    entry's other fields. An entry that holds it already is not in the patch."""
+    patch = {}
+    for key, expires in expiries.items():
+        name = entry_name(key)
+        fields = load_entry(meta[name])
+        if fields.pop("expires_at", None) == expires:
+            continue
+        if expires is not None:
+            fields["expires_at"] = expires
+        patch[name] = dump_entry(fields)
+    return patch
+
+
 class KvStamp(Step):
     """Records the rotation once it took effect (design §3.2, §3.4): first each rotated key's
     expires_at in its entry, the expiry its plan staged for it, cleared where it staged none or
     an empty one; then, in one check-and-set write of the run state, the rotated keys' stamps, the
     leaf's status ok and last run, the nightly run's backoff cleared, and its consumers: what the
     plan's activation read from the cluster, none when it read nothing. The core appends it to
-    every plan (design R20)."""
+    every plan (design R20).
+
+    Its first run stages what it found before it writes anything. Its undo puts that back, whether
+    neither, one or both of the writes landed, and only that: each key's expires_at and stamp or
+    their absence, the consumers and the backoff; the status and last run too where no failure was
+    recorded over them. A failure before the first write, and that write refused, report that the
+    step did not land."""
 
     type = "kv.stamp"
     silent = True
+    mutates = True
 
     def __init__(self, leaf: str, keys: tuple[str, ...], consumers: tuple[str, ...] = ()):
         super().__init__("kv.stamp", f"stamp {', '.join(keys)}")
@@ -188,31 +230,8 @@ class KvStamp(Step):
         self.consumers = consumers
 
     def run(self, ctx: Context) -> str:
-        meta = ctx.bao.metadata(self.leaf)
-        if meta is None:
-            raise StepFailed(
-                f"no leaf {self.leaf}: it is gone from the store, so nothing is stamped"
-            )
-        expiries = {k: ctx.staged(expiry_name(k)) or None for k in self.keys}
-        patch, cleared = {}, []
-        for key, expires in expiries.items():
-            name = entry_name(key)
-            if name not in meta:
-                if expires is None:
-                    continue
-                raise StepFailed(f"{self.leaf} has no entry {name}: its expiry cannot be written")
-            fields = load_entry(meta[name])
-            if fields.get("expires_at") == expires:
-                continue
-            if expires is None:
-                cleared.append(key)
-                fields.pop("expires_at")
-            else:
-                fields["expires_at"] = expires
-            patch[name] = dump_entry(fields)
-        if patch:
-            ctx.bao.patch_metadata(self.leaf, patch)
         today = ctx.now.date().isoformat()
+        expiries = {k: ctx.staged(expiry_name(k)) or None for k in self.keys}
 
         def stamp(state: LeafState) -> None:
             state.stamps |= dict.fromkeys(self.keys, today)
@@ -222,7 +241,67 @@ class KvStamp(Step):
             state.failed_nights = 0
             state.held_by = None
 
-        ctx.state.update(self.leaf, stamp)
+        sent = 0
+        try:
+            meta = ctx.bao.metadata(self.leaf)
+            if meta is None:
+                raise StepFailed(
+                    f"no leaf {self.leaf}: it is gone from the store, so nothing is stamped"
+                )
+            held = _expiries(meta, self.keys)
+            for key, expires in expiries.items():
+                if expires is not None and key not in held:
+                    raise StepFailed(
+                        f"{self.leaf} has no entry {entry_name(key)}: its expiry cannot be written"
+                    )
+            if ctx.staged(FOUND) is None:
+                found = {"expiries": held, "state": ctx.state.of(self.leaf).dump()}
+                ctx.stage(FOUND, json.dumps(found))
+            if patch := _expiry_patch(meta, {key: expiries[key] for key in held}):
+                sent += 1
+                ctx.bao.patch_metadata(self.leaf, patch)
+            sent += 1
+            ctx.state.update(self.leaf, stamp)
+        except Exception as e:
+            if sent == 0 or (sent == 1 and isinstance(e, OpenBaoError) and e.refused):
+                raise not_landed(e) from e
+            raise
         expire = "".join(f"; {k} expires {d}" for k, d in expiries.items() if d is not None)
+        cleared = [key for key, was in held.items() if was is not None and expiries[key] is None]
         clear = "".join(f"; {key} expiry cleared" for key in cleared)
         return f"{', '.join(self.keys)} rotated {today}{expire}{clear}"
+
+    def undo(self, ctx: Context) -> str:
+        memo = ctx.staged(FOUND)
+        if memo is None:
+            return "nothing was stamped"
+        doc = json.loads(memo)
+        found = LeafState.load(doc["state"])
+
+        def put_back(state: LeafState) -> None:
+            for key in self.keys:
+                state.stamps.pop(key, None)
+                if key in found.stamps:
+                    state.stamps[key] = found.stamps[key]
+            state.consumers = found.consumers
+            # Fewer than the stamp found: it cleared them, and these are counted since.
+            if state.failed_nights < found.failed_nights:
+                state.failed_nights += found.failed_nights
+            state.held_by = state.held_by or found.held_by
+            if state.status == "ok":
+                state.status, state.last_run = found.status, found.last_run
+
+        # What stands as the stamp found it is not written: a store that refused the stamp's write
+        # refuses this one too, and the rollback would stop over a write that never landed.
+        state = ctx.state.of(self.leaf)
+        held = state.dump()
+        put_back(state)
+        stamped = state.dump() != held
+        if stamped:
+            ctx.state.update(self.leaf, put_back)
+        meta = ctx.bao.metadata(self.leaf) or {}
+        expiries = {k: d for k, d in doc["expiries"].items() if entry_name(k) in meta}
+        patch = _expiry_patch(meta, expiries)
+        if patch:
+            ctx.bao.patch_metadata(self.leaf, patch)
+        return "what the stamp found is back" if stamped or patch else "holds what the stamp found"

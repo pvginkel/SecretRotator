@@ -7,6 +7,7 @@ import datetime
 import json
 import threading
 import time
+import urllib.error
 
 from fake_openbao import TOKEN, WRITTEN_AT, FakeOpenBao
 from fixtures import COMPLIANT, compliant_store, data_of
@@ -54,6 +55,24 @@ def fake_of(store, data=None):
             for path, leaf in store.items()
         }
     )
+
+
+def lose_answer(bao, method, path, *, lands=True):
+    """The next such request to the fake lands and its answer is lost; lands False: the request
+    itself is."""
+    area, leaf = path.removeprefix("kv/").split("/", 1)
+    name = f"{method.lower()}_{area}"
+    real = getattr(bao, name)
+
+    def lost(asked, *args):
+        if asked != leaf:
+            return real(asked, *args)
+        setattr(bao, name, real)
+        if lands:
+            real(asked, *args)
+        raise urllib.error.URLError("the connection was reset")
+
+    setattr(bao, name, lost)
 
 
 def client(bao):
