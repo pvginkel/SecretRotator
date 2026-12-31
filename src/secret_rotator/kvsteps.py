@@ -96,17 +96,18 @@ def _from_name(step: str) -> str:
 
 def unwritten(ctx: Context) -> bool:
     """Whether the plan's new values never reached its primary leaf: its kv.write sent no patch, or
-    OpenBao refused each. One whose outcome is not known, its answer lost or the rotator killed over
-    it, counts as written, and so does one a rollback has undone: a version of the leaf holds the
-    values."""
+    OpenBao refused each. One whose outcome is not known, its answer lost, the rotator killed over
+    it or the leaf unreadable after a refusal, counts as written, and so does one a rollback has
+    undone: a version of the leaf holds the values."""
     return not ctx.staged(_from_name(WRITE))
 
 
 class KvPatch(Step):
     """Patches data keys of one leaf to staged values by KV v2 patch, so the leaf's other keys are
     never rewritten, and verifies them by read-back. The version it started from is staged before
-    it writes, and cleared again when OpenBao refuses the patch and no run before it may have
-    landed; its undo patches the same keys back to their values in that version."""
+    it writes, and cleared again when OpenBao refuses the patch, the leaf read again does not hold
+    the new values and no run before it may have landed; its undo patches the same keys back to
+    their values in that version."""
 
     mutates = True
 
@@ -135,8 +136,12 @@ class KvPatch(Step):
             version = ctx.bao.patch(self.leaf, want, cas=current.number)
         except OpenBaoError as e:
             if first and e.refused:
+                # The answer may be to the client's own read after a patch that landed, so the
+                # leaf says whether this one did.
                 with contextlib.suppress(OpenBaoError):  # uncleared, it counts as written
-                    ctx.stage(memo, "")
+                    found = ctx.bao.read(self.leaf)
+                    if found is None or not _holds(found, want):
+                        ctx.stage(memo, "")
             raise
         self._verify(ctx, want)
         return f"v{start} → v{version}"

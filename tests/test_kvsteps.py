@@ -250,6 +250,34 @@ class TestUnwritten:
             self.write(bao, ctx, "HTTP 403")
         assert not unwritten(ctx)
 
+    @pytest.mark.parametrize("status", [403, 500])
+    def test_a_refusal_after_which_the_leaf_cannot_be_read_counts_as_written(self, status):
+        bao = fake()
+        ctx = self.ctx(bao)
+
+        def patch_data(*args):
+            bao.refuse["GET", f"kv/data/{LEAF}"] = status
+            return bao.answer(403, {"errors": ["permission denied"]})
+
+        bao.patch_data = patch_data
+        self.write(bao, ctx, f"^PATCH kv/data/{LEAF}: HTTP 403")
+        assert not unwritten(ctx)
+
+    def test_one_refused_over_another_writer_s_version_leaves_that_version_alone(self):
+        bao = fake()
+        ctx = self.ctx(bao)
+        real = bao.patch_data
+
+        def patch_data(leaf, *args):
+            bao.new_version(leaf, bao.data(leaf) | {"token": "THEIRS"})
+            return real(leaf, *args)
+
+        bao.patch_data = patch_data
+        self.write(bao, ctx, "check-and-set")
+        assert unwritten(ctx)
+        assert KvWrite(LEAF, ("token",)).undo(ctx) == "nothing was written"
+        assert bao.data(LEAF)["token"] == "THEIRS" and bao.version(LEAF) == 2
+
     def test_a_refusal_it_cannot_record_counts_as_written_and_reads_as_it_was(self):
         bao = fake()
         ctx = self.ctx(bao)

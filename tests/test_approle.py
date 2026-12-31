@@ -116,10 +116,13 @@ class World:
             ansible=self.ansible,
         )
 
-    def executor(self, leaf, *answers):
+    def executor(self, leaf, *answers, credential_leaf=None):
+        """credential_leaf: the leaf the run's client logs in with, as the CLI's does."""
         self.recorder = Recorder(*answers)
+        bao = client(self.bao)
+        bao.credential_leaf = credential_leaf
         return Executor(
-            client(self.bao),
+            bao,
             self.plan(leaf),
             self.recorder,
             lock(self.bao),
@@ -437,6 +440,31 @@ class TestTheRuns:
         assert executor.abort() is Outcome.ROLLED_BACK
         assert set(world.live("rotator")) == {"SECRET-old-rotator", "SECRET-stray-rotator"}
         assert expiry(world.bao, ROTATOR) is None
+
+    def test_a_read_refused_after_the_write_of_its_own_leaf_rolls_the_old_secret_id_back(
+        self, tmp_path
+    ):
+        world = World(tmp_path)
+        executor = world.executor(ROTATOR, credential_leaf=ROTATOR)
+        read, patch = world.bao.get_data, world.bao.patch_data
+
+        def refused_once(*args):
+            world.bao.get_data = read
+            return world.bao.answer(403, {"errors": ["permission denied"]})
+
+        def patch_data(*args):
+            landed = patch(*args)
+            world.bao.patch_data, world.bao.get_data = patch, refused_once
+            return landed
+
+        world.bao.patch_data = patch_data
+        assert executor.run() is Outcome.FAILED
+        (failure,) = world.recorder.failures()
+        assert failure.step.id == "kv.write"
+        assert world.bao.data(ROTATOR)["secret_id"].startswith("SECRET-rotator-new")
+        assert executor.abort() is Outcome.ROLLED_BACK
+        assert world.bao.data(ROTATOR)["secret_id"] == "SECRET-old-rotator"
+        assert set(world.live("rotator")) == {"SECRET-old-rotator", "SECRET-stray-rotator"}
 
     def test_a_rollback_puts_the_secret_back_and_rolls_eso_again(self, tmp_path):
         world = World(tmp_path)
