@@ -45,9 +45,10 @@ eso/prd/argocd-hooks/git:
   args: {"type":"github-pat"}
   interval: 365d
   activate: none
-  notes: "The Argo CD hooks' own classic PAT on pvginkel, not argocd/prd/git's: the PreSync and
-    Destroy Stage Jobs clone each pvginkel deploy repo, push pvginkel/TerraformState and create the
-    deploy repos' GitHub webhooks."
+  notes: "The Argo CD hooks' own classic PAT on pvginkel, scope repo, not argocd/prd/git's: the
+    PreSync and Destroy Stage Jobs clone each pvginkel deploy repo, push pvginkel/TerraformState and
+    create the deploy repos' GitHub webhooks. Today both leaves hold one token: delete the old one
+    only once both are renewed."
 
 eso/prd/argocd-hooks/keycloak/homelab:
   kind: keycloak-client
@@ -66,7 +67,8 @@ eso/prd/argocd/prd/git:
   activate: none
   notes: "Argo CD's own repository credential for https://github.com/pvginkel/ (ArgoCDDeploy and
     every deploy repo), read only; a classic PAT with the repo scope (Ansible
-    docs/runbooks/argocd.md). Not the hooks' PAT (argocd-hooks/git)."
+    docs/runbooks/argocd.md). Not the hooks' PAT (argocd-hooks/git), though today both leaves hold
+    one token: delete the old one only once both are renewed."
 
 eso/prd/argocd/prd/oidc:
   kind: keycloak-client
@@ -133,14 +135,16 @@ eso/prd/electronics-inventory/prd/mouser:
   args: {"type":"mouser-api-key"}
   interval: 365d
   activate: auto
-  notes: "ElectronicsInventory's Mouser Search API key (part-number and keyword search)."
+  notes: "ElectronicsInventory's Mouser Search API key (part-number and keyword search). Its account
+    isn't written down: it is the one whose API Hub shows a Search API key."
 
 eso/prd/electronics-inventory/prd/openai:
   kind: manual
   args: {"type":"openai-api-key"}
   interval: 365d
   activate: auto
-  notes: "ElectronicsInventory's backend."
+  notes: "ElectronicsInventory's backend. Permissions All; its OpenAI project is in AnsibleSpecs
+    secret-rotation/catalog.md."
 
 eso/prd/fieldnotes/prd/client-token-mcp:
   kind: random
@@ -173,7 +177,9 @@ eso/prd/fieldnotes/prd/store-token:
   args: {"type":"github-pat"}
   interval: 365d
   activate: auto
-  notes: "Fieldnotes' store remote: every write commits and pushes pvginkel/Fieldnotes on main."
+  notes: "Fieldnotes' store remote: every write commits and pushes pvginkel/Fieldnotes on main. A
+    fine-grained PAT on pvginkel, for that repository alone, with Contents read and write; GitHub
+    adds Metadata read."
 
 eso/prd/fieldnotes/prd/youtrack-token:
   kind: youtrack-token
@@ -197,8 +203,10 @@ eso/prd/git-sync/prd/github:
   args: {"type":"github-pat"}
   interval: 365d
   activate: none
+  expires_at: "2027-09-30"
   notes: "git-sync's daily mirror into Gitblit: lists and fetches every repo of the owners pvginkel,
-    NetIDE, TQLApp and rust-js, private ones included; read only."
+    NetIDE, TQLApp and rust-js, pvginkel's private ones included; read only. A fine-grained PAT on
+    pvginkel, for all its repositories, with Contents read; GitHub adds Metadata read."
 
 eso/prd/grafana/prd/admin:
   kind: grafana-admin
@@ -245,7 +253,8 @@ eso/prd/intercom/prd/openai:
   args: {"type":"openai-api-key"}
   interval: 365d
   activate: auto
-  notes: "IntercomServer: the Realtime API and web search."
+  notes: "IntercomServer: the Realtime API and web search. Permissions All; its OpenAI project is in
+    AnsibleSpecs secret-rotation/catalog.md."
 
 eso/prd/iot/prd/app:
   kind: random
@@ -315,7 +324,8 @@ eso/prd/kubecoder/dev/bot-token:
   interval: 365d
   activate: auto
   notes: "KubeCoder's bot, one per stage: dev's posts to the operator's DM, prd's to the homelab
-    alerts group, where it must be a member that can post."
+    alerts group, where it must be a member that can post. Its @username is in AnsibleSpecs
+    secret-rotation/catalog.md."
 
 eso/prd/kubecoder/dev/catalog:
   kind: manual
@@ -350,9 +360,10 @@ eso/prd/kubecoder/dev/github-token:
   args: {"type":"github-pat"}
   interval: 365d
   activate: auto
-  notes: "KubeCoder's classic PAT on pvginkel (KubeCoder docs/conventions/secrets.md): the stage's
-    controller clones every repo pvginkel can see; as the catalog's github-rw, environments with
-    github: rw and their Terraform state sidecar push (pvginkel/TerraformState)."
+  notes: "KubeCoder's classic PAT on pvginkel, scopes repo and workflow (KubeCoder
+    docs/conventions/secrets.md): the stage's controller clones every repo pvginkel can see; as the
+    catalog's github-rw, environments with github: rw and their Terraform state sidecar push
+    (pvginkel/TerraformState)."
 
 # kubecoder-mcp checks the token; the environments that hold it restart with the controller.
 eso/prd/kubecoder/dev/mcp-auth-token:
@@ -370,7 +381,8 @@ eso/prd/kubecoder/prd/bot-token:
   interval: 365d
   activate: auto
   notes: "KubeCoder's bot, one per stage: dev's posts to the operator's DM, prd's to the homelab
-    alerts group, where it must be a member that can post."
+    alerts group, where it must be a member that can post. Its @username is in AnsibleSpecs
+    secret-rotation/catalog.md."
 
 # The keys without a kind of their own are the leaf's manual ones: argocd-token, grafana-api-key,
 # openai-api-key, ssh-key-homeassistant and ssh-key-pve.
@@ -407,7 +419,9 @@ eso/prd/kubecoder/prd/catalog:
     grafana-api-key:
       args: {"type":"grafana-api-key"}
       notes: "The FieldnotesApp environment's GRAFANA_TOKEN: posts dashboards (overwrite) and
-        queries datasources through Grafana's proxy."
+        queries datasources through Grafana's proxy. A token of the service account claude, role
+        Admin. Today jenkins/grafana-api holds the same one: delete the old one only once both are
+        renewed."
     homeassistant-mcp-token: {kind: "copy:eso/prd/homeassistant-mcp/prd/mcp#bearer-token"}
     iotsupport-agent-client-id: {kind: none}
     iotsupport-agent-client-secret:
@@ -442,7 +456,8 @@ eso/prd/kubecoder/prd/catalog:
     openai-api-key:
       args: {"type":"openai-api-key"}
       notes: "The environments whose manifest asks for it (NewsFilter, ElectronicsInventory,
-        DesignAssistant), whose suites call the live API; the dev bag copies it."
+        DesignAssistant), whose suites call the live API; the dev bag copies it. Permissions All;
+        its OpenAI project is in AnsibleSpecs secret-rotation/catalog.md."
     pilot-dev-test-password:
       kind: external
       activate: none
@@ -502,9 +517,10 @@ eso/prd/kubecoder/prd/github-token:
   args: {"type":"github-pat"}
   interval: 365d
   activate: auto
-  notes: "KubeCoder's classic PAT on pvginkel (KubeCoder docs/conventions/secrets.md): the stage's
-    controller clones every repo pvginkel can see; as the catalog's github-rw, environments with
-    github: rw and their Terraform state sidecar push (pvginkel/TerraformState)."
+  notes: "KubeCoder's classic PAT on pvginkel, scopes repo and workflow (KubeCoder
+    docs/conventions/secrets.md): the stage's controller clones every repo pvginkel can see; as the
+    catalog's github-rw, environments with github: rw and their Terraform state sidecar push
+    (pvginkel/TerraformState)."
 
 # kubecoder-mcp checks the token; the environments that hold it restart with the controller.
 eso/prd/kubecoder/prd/mcp-auth-token:
@@ -522,7 +538,9 @@ eso/prd/media/prd/gluetun-wg:
   args: {"type":"torguard-wireguard"}
   interval: 365d
   activate: auto
-  notes: "gluetun's WireGuard config for mydownloads, mounted whole as wg0.conf."
+  notes: "gluetun's WireGuard config for mydownloads, mounted whole as wg0.conf. The TorGuard server
+    and settings are in AnsibleSpecs secret-rotation/catalog.md. No port needs forwarding there:
+    gluetun lets nothing in from the tunnel."
 
 eso/prd/media/prd/mydownloads-firebase:
   kind: google-sa-key
@@ -534,7 +552,7 @@ eso/prd/media/prd/mydownloads-tvdb:
   args: {"type":"tvdb-api-key"}
   interval: 365d
   activate: auto
-  notes: "mydownloads' TheTVDB API key."
+  notes: "mydownloads' TheTVDB API key. Its account is in AnsibleSpecs secret-rotation/catalog.md."
 
 eso/prd/media/prd/mydownloads-user:
   kind: samba-user
@@ -549,7 +567,8 @@ eso/prd/newsfilter/prd/openai:
   args: {"type":"openai-api-key"}
   interval: 365d
   activate: none
-  notes: "The hourly newsfilter CronJob's article scorer."
+  notes: "The hourly newsfilter CronJob's article scorer. Permissions All; its OpenAI project is in
+    AnsibleSpecs secret-rotation/catalog.md."
 
 eso/prd/newsfilter/prd/telegram:
   kind: manual
@@ -558,7 +577,8 @@ eso/prd/newsfilter/prd/telegram:
   activate: none
   keys:
     bot-token:
-      notes: "The newsfilter bot: posts qualifying articles to the chats in chat-ids."
+      notes: "The newsfilter bot: posts qualifying articles to the chats in chat-ids. Its @username
+        is in AnsibleSpecs secret-rotation/catalog.md."
     chat-ids: {kind: none}
 
 # The keys without a kind of their own are the leaf's manual ones: the users' passwords and
@@ -620,9 +640,10 @@ eso/prd/notifications/prd/registrations:
       kind: manual
       args: {"type":"telegram-bot-token"}
       interval: 365d
-      notes: "KerstDiner's own bot: the registration kerstdiner posts the households' changes to
-        the family's KerstDiner group with it, where it must be an admin, so that a dismiss can
-        delete its message. This key is its only copy: no other leaf holds it."
+      notes: "KerstDiner's own bot: the registration kerstdiner posts the households' changes to the
+        family's KerstDiner group with it, where it must be an admin, so that a dismiss can delete
+        its message. This key is its only copy: no other leaf holds it. Its @username is in
+        AnsibleSpecs secret-rotation/catalog.md."
     kerstdiner-telegram-chat-ids: {kind: none}
     kubecoder-dev-telegram-bot-token: {kind: "copy:eso/prd/kubecoder/dev/bot-token#token"}
     kubecoder-dev-telegram-chat-ids: {kind: none}
@@ -761,7 +782,8 @@ eso/prd/prometheus/prd/telegram:
   keys:
     bot_token:
       notes: "Alertmanager's own bot (slice 018), neither the Jenkins nor the telegram-mcp bot:
-        posts alerts in the chat of chat_id."
+        posts alerts in the chat of chat_id. Its @username is in AnsibleSpecs
+        secret-rotation/catalog.md."
     chat_id: {kind: none}
 
 eso/prd/recipe-import/prd/openai:
@@ -771,7 +793,8 @@ eso/prd/recipe-import/prd/openai:
   activate: auto
   notes: "RecipeImportServer's own key, with which it reads a recipe page or photo. The OpenAI
     project it is made in has to allow the models the server asks for (RecipeImportServer
-    backend/app/app_config.py)."
+    backend/app/app_config.py). Permissions All; its OpenAI project is in AnsibleSpecs
+    secret-rotation/catalog.md."
 
 eso/prd/recipe-import/prd/trello:
   kind: manual
@@ -780,11 +803,13 @@ eso/prd/recipe-import/prd/trello:
   activate: auto
   keys:
     api_key:
-      notes: "RecipeImportServer's Trello API key, with which it makes the recipe cards. token
-        authorizes it: a new key needs a new token."
+      notes: "RecipeImportServer's Trello API key, with which it makes the recipe cards: the
+        Power-Up Convert Boodschappen's. token authorizes it: a new key needs a new token."
     token:
-      notes: "RecipeImportServer's own user token for api_key. Its Trello account has to be a member
-        of the recipe board (trello.boardId in RecipeImportDeploy config/prd/values.yaml)."
+      notes: "RecipeImportServer's own user token for api_key, the Power-Up Convert Boodschappen's.
+        Allow it signed in as the Trello account in AnsibleSpecs secret-rotation/catalog.md, which
+        has to be a member of the recipe board (trello.boardId in RecipeImportDeploy
+        config/prd/values.yaml)."
 
 eso/prd/registry/prd/http-signing:
   kind: random
@@ -797,7 +822,9 @@ eso/prd/sonos-controller/prd/plex:
   interval: 365d
   activate: auto
   notes: "SonosController's Plex token, which it browses the Plex library and queues music with;
-    copied into the KubeCoder prd catalog as plex-token for SonosController's environments."
+    copied into the KubeCoder prd catalog as plex-token for SonosController's environments. Its
+    account is in AnsibleSpecs secret-rotation/catalog.md. Today's is the token of the Plex Media
+    Server itself: don't remove that device in step 4, which would sign the server out."
 
 eso/prd/storage/prd/backup-server:
   kind: random
@@ -835,7 +862,8 @@ eso/prd/telegram-mcp/prd/telegram:
   activate: auto
   keys:
     bot-token:
-      notes: "The telegram-mcp bot, for IntercomServer: broadcasts to every chat in chat-ids."
+      notes: "The telegram-mcp bot, for IntercomServer: broadcasts to every chat in chat-ids. Its
+        @username is in AnsibleSpecs secret-rotation/catalog.md."
     chat-ids: {kind: none}
 
 eso/prd/trello-mcp/prd/trello:
@@ -847,13 +875,15 @@ eso/prd/trello-mcp/prd/trello:
       kind: manual
       args: {"type":"trello-api-credential"}
       interval: 365d
-      notes: "The Trello MCP server's TRELLO_API_KEY. How it really rotates is ANS-285's."
+      notes: "The Trello MCP server's TRELLO_API_KEY, the Power-Up Bot's. How it really rotates is
+        ANS-285's."
     token:
       kind: manual
       args: {"type":"trello-api-credential"}
       interval: 365d
-      notes: "The Trello MCP server's TRELLO_TOKEN, a user token that authorizes api-key. How it
-        really rotates is ANS-285's."
+      notes: "The Trello MCP server's TRELLO_TOKEN, a user token that authorizes api-key, the
+        Power-Up Bot's. Allow it signed in as the Trello account in AnsibleSpecs
+        secret-rotation/catalog.md. How it really rotates is ANS-285's."
 
 eso/prd/version-poller/prd/jenkins:
   kind: jenkins-token
@@ -921,7 +951,8 @@ iac/tf-backend:
     github_token:
       args: {"type":"github-pat"}
       notes: "The break-glass terraform-backend-git on the operator workstation (Ansible
-        scripts/tf-backend.sh): pushes pvginkel/TerraformState on main."
+        scripts/tf-backend.sh): pushes pvginkel/TerraformState on main. A classic PAT on pvginkel,
+        scope repo."
 
 # The rotator's own credentials (catalog § rotator/): iac-impl materialises both into the iac
 # container.
@@ -946,9 +977,10 @@ jenkins/grafana-api:
   args: {"type":"grafana-api-key"}
   interval: 365d
   activate: none
-  notes: "Jenkins' own Grafana service account, role Editor: the shared step
-    grafanaDashboards.publish posts each repo's dashboards with it. Not the KubeCoder catalog's
-    grafana-api-key, which is projected into dev environments."
+  notes: "The shared step grafanaDashboards.publish posts each repo's dashboards with it. It is
+    meant to be of a service account of Jenkins' own, role Editor. Today it is the KubeCoder
+    catalog's grafana-api-key, of the service account claude: make Jenkins its own account, and
+    leave claude's token alone."
 
 jenkins/home-automation-fleet:
   kind: home-assistant-token
@@ -1000,7 +1032,7 @@ jenkins/openai-ci-cd:
   interval: 365d
   activate: none
   notes: "DesignAssistant's UAT deploy job (Jenkinsfile.deploy-uat), which regenerates the canon
-    derivatives."
+    derivatives. Permissions All; its OpenAI project is in AnsibleSpecs secret-rotation/catalog.md."
 
 jenkins/recipe-import-android-keystore:
   kind: manual
@@ -1127,7 +1159,8 @@ rotator/telegram:
   args: {"type":"telegram-bot-token"}
   interval: 365d
   activate: none
-  notes: "The Secret Rotator bot: posts in the Homelab Alerts group."
+  notes: "The Secret Rotator bot: posts in the Homelab Alerts group. Its @username is in
+    AnsibleSpecs secret-rotation/catalog.md."
 
 rotator/youtrack:
   kind: youtrack-token
