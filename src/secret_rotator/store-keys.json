@@ -104,6 +104,9 @@
   "eso/prd/homeassistant-mcp/prd/homeassistant": [
     "token"
   ],
+  "eso/prd/homeassistant-mcp/prd/mcp": [
+    "bearer-token"
+  ],
   "eso/prd/iac-provisioner/api/token": [
     "token"
   ],
@@ -273,8 +276,6 @@
     "bridge-token",
     "mvdbovenkamp-hash",
     "mvdbovenkamp-password",
-    "operator-hash",
-    "operator-password",
     "pvginkel-hash",
     "pvginkel-password"
   ],
@@ -431,10 +432,6 @@
     "password"
   ],
   "jenkins/iotsupport-pipeline-oidc": [
-    "client_id",
-    "client_secret"
-  ],
-  "jenkins/keycloak-da-admin": [
     "client_id",
     "client_secret"
   ],

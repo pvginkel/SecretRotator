@@ -220,6 +220,11 @@ eso/prd/homeassistant-mcp/prd/homeassistant:
   interval: 14d
   activate: auto
 
+eso/prd/homeassistant-mcp/prd/mcp:
+  kind: random
+  interval: 14d
+  activate: auto
+
 eso/prd/iac-provisioner/api/token:
   kind: random
   interval: 14d
@@ -368,7 +373,7 @@ eso/prd/kubecoder/prd/bot-token:
     alerts group, where it must be a member that can post."
 
 # The keys without a kind of their own are the leaf's manual ones: argocd-token, grafana-api-key,
-# homeassistant-mcp-token, openai-api-key, ssh-key-homeassistant and ssh-key-pve.
+# openai-api-key, ssh-key-homeassistant and ssh-key-pve.
 # ansible-vault-password is the bootstrap tier, external; the other external keys are renewed where
 # they are made and written here by hand.
 eso/prd/kubecoder/prd/catalog:
@@ -403,11 +408,7 @@ eso/prd/kubecoder/prd/catalog:
       args: {"type":"grafana-api-key"}
       notes: "The FieldnotesApp environment's GRAFANA_TOKEN: posts dashboards (overwrite) and
         queries datasources through Grafana's proxy."
-    homeassistant-mcp-token:
-      interval: never
-      notes: "At never until the server homeassistant-mcp checks a token: it answers a request
-        without one. Every prd environment has this value as HOMEASSISTANT_MCP_TOKEN. Whether it is
-        also a token of Home Assistant itself isn't written down."
+    homeassistant-mcp-token: {kind: "copy:eso/prd/homeassistant-mcp/prd/mcp#bearer-token"}
     iotsupport-agent-client-id: {kind: none}
     iotsupport-agent-client-secret:
       kind: external
@@ -594,14 +595,6 @@ eso/prd/notifications/prd/ntfy-auth:
         mvdbovenkamp's phone logs in with it at https://ntfy.webathome.org. ntfy takes only
         mvdbovenkamp-hash: hash the new password into it first (Ansible
         docs/runbooks/notifications.md#seeding-both-leaves). mvdbovenkamp then logs in again."
-    operator-hash:
-      kind: none
-      notes: "Dead since 2026-10-31, when ntfy's user operator became pvginkel: nothing reads it,
-        and it goes with operator-password."
-    operator-password:
-      kind: none
-      notes: "Dead since 2026-10-31, when ntfy's user operator became pvginkel: it logs in nowhere,
-        and it goes with operator-hash."
     pvginkel-hash:
       kind: external
       activate: none
@@ -985,13 +978,6 @@ jenkins/iot-mqtt:
 jenkins/iotsupport-pipeline-oidc:
   kind: keycloak-client
   args: {"realm":"homelab"}
-  interval: 14d
-  activate: none
-
-# To be deleted under ANS-229; the seed holds whether or not the store still has it.
-jenkins/keycloak-da-admin:
-  kind: keycloak-client
-  args: {"realm":"homelab-dev"}
   interval: 14d
   activate: none
 

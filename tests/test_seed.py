@@ -378,18 +378,6 @@ def test_every_entry_fits_the_metadata_s_512_bytes(entries):
             assert len(dump_entry(fields).encode()) <= MAX_VALUE_BYTES, (leaf, key)
 
 
-def test_it_holds_once_keycloak_da_admin_is_deleted(store):
-    # ANS-229 deletes the leaf; the seed keeps it until then.
-    del store["jenkins/keycloak-da-admin"]
-    with tempfile.TemporaryDirectory() as tmp:
-        keys = Path(tmp, "keys.json")
-        keys.write_text(json.dumps(store))
-        code, lines = audit_offline(keys)
-    assert lines[0] == "seed leaf not in the key file: jenkins/keycloak-da-admin"
-    assert lines[-1].startswith(f"0 finding(s) on 0 of {len(store)} leaf(s)")
-    assert code == 0
-
-
 def test_it_holds_until_jenkins_grafana_token_is_stored(store):
     # The operator creates the token in Grafana and stores it (slice 046 Ruling D1).
     del store["jenkins/grafana-api"]
@@ -441,7 +429,6 @@ def test_a_note_the_catalog_gives_one_key_of_a_leaf_is_that_key_s_alone(entries)
             "ansible-vault-password",
             "argocd-token",
             "grafana-api-key",
-            "homeassistant-mcp-token",
             "iotsupport-agent-client-secret",
             "iotsupport-prd-db-readonly-password",
             "mosquitto-password",
@@ -466,8 +453,6 @@ def test_a_note_the_catalog_gives_one_key_of_a_leaf_is_that_key_s_alone(entries)
             "mvdbovenkamp-hash",
             "bridge-hash",
             "bridge-token",
-            "operator-password",
-            "operator-hash",
         },
         REGISTRATIONS: {
             "kerstdiner-telegram-bot-token",
@@ -563,8 +548,8 @@ def test_the_keys_rotated_outside_the_tool_are_external_at_365_days(entries):
 
 
 def test_the_never_keys_that_stay_until_their_cards_land(entries):
-    # design R84; and, since 2026-12-31, what restarts Pilot (test_what_restarts_pilot_is_on_hold),
-    # the read-only roles' markers and the catalog's homeassistant-mcp-token.
+    # design R84; and, since 2026-12-31, what restarts Pilot (test_what_restarts_pilot_is_on_hold)
+    # and the read-only roles' markers.
     never = {
         (leaf, key, fields["kind"])
         for leaf, by_key in entries.items()
@@ -581,7 +566,6 @@ def test_the_never_keys_that_stay_until_their_cards_land(entries):
         ("shared/samba/users", "mvdbovenkamp", "manual"),
         ("shared/jenkins/admin-password", "password", "manual"),
         ("rotator/approle/eso-dev", "secret_id", "approle"),
-        (CATALOG, "homeassistant-mcp-token", "manual"),
         *ON_HOLD,
         *((f"rotator/terraform/{at}", TERRAFORM[at][0], "terraform") for at in HELD),
     }
@@ -717,8 +701,6 @@ def test_the_notifications_leaves_mint_their_tokens_and_hold_or_copy_the_bots_ke
         "pvginkel-hash": ("external", "365d", "none"),
         "mvdbovenkamp-hash": ("external", "365d", "none"),
         "bridge-hash": ("external", "365d", "none"),
-        "operator-password": ("none", None, None),
-        "operator-hash": ("none", None, None),
     }
 
 
