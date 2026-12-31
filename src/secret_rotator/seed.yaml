@@ -7,8 +7,9 @@
 # fields over the default's. annotate expands it into one rotation_<key> entry per data key: the
 # default's kind on each key it may rotate, its other fields on each key whose kind takes them.
 # args is a mapping, every other field a string; interval is absent only where every key is a copy
-# or none. `marker: <key>` declares a marker leaf (catalog § rotator/), created with that one data
-# key.
+# or none. A key is none only where it is a user name or a client id beside its secret: any other
+# value that is no secret goes into the settings of what reads it, not into OpenBao.
+# `marker: <key>` declares a marker leaf (catalog § rotator/), created with that one data key.
 ---
 
 # --- eso/dev: the dev cluster is off by default; nothing is activated ------------------------
@@ -341,7 +342,6 @@ eso/prd/kubecoder/dev/catalog:
     openai-api-key: {kind: "copy:eso/prd/kubecoder/prd/catalog#openai-api-key"}
     pilot-projects-token: {kind: "copy:eso/prd/pilot/projects-token#token"}
     pilot-sync-token: {kind: "copy:eso/prd/pilot/dev/sync#token"}
-    tf-backend-age-public-key: {kind: "copy:iac/tf-backend#age_public_key"}
     tf-backend-age-secret-key: {kind: "copy:iac/tf-backend#age_secret_key"}
     youtrack-mcp-token: {kind: "copy:eso/prd/youtrack/prd/mcp#bearer-token"}
 
@@ -450,8 +450,7 @@ eso/prd/kubecoder/prd/catalog:
       kind: mosquitto-user
       notes: "The broker user kubecoder (mosquitto-username), one user every prd environment that
         selects it shares; its bcrypt hash is the kubecoder line of HomelabAppsDeploy
-        mosquitto/config/prd/values.yaml, which the broker reads only on a restart of
-        mosquitto-prd/deployment/mosquitto."
+        mosquitto/config/prd/values.yaml, and the sync of a changed line restarts the broker."
     mosquitto-username: {kind: none}
     openai-api-key:
       args: {"type":"openai-api-key"}
@@ -493,7 +492,6 @@ eso/prd/kubecoder/prd/catalog:
       notes: "Logs in as root on every PVE node and on the UDM Pro (router.home);
         its public half is Ansible ansible/files/pve.pub (comment pve-root); the Ansible environment
         writes it to ~/.ssh/id_ed25519_pve."
-    tf-backend-age-public-key: {kind: "copy:iac/tf-backend#age_public_key"}
     tf-backend-age-secret-key: {kind: "copy:iac/tf-backend#age_secret_key"}
     trello-api-key: {kind: "copy:eso/prd/trello-mcp/prd/trello#api-key"}
     trello-bearer-token: {kind: "copy:eso/prd/trello-mcp/prd/trello#bearer-token"}
@@ -577,9 +575,9 @@ eso/prd/newsfilter/prd/telegram:
   activate: none
   keys:
     bot-token:
-      notes: "The newsfilter bot: posts qualifying articles to the chats in chat-ids. Its @username
-        is in AnsibleSpecs secret-rotation/catalog.md."
-    chat-ids: {kind: none}
+      notes: "The newsfilter bot: posts qualifying articles to the chats that NewsfilterDeploy
+        config/prd/values.yaml lists as telegramChatIds. Its @username is in AnsibleSpecs
+        secret-rotation/catalog.md."
 
 # The keys without a kind of their own are the leaf's manual ones: the users' passwords and
 # bridge-token.
@@ -644,11 +642,8 @@ eso/prd/notifications/prd/registrations:
         family's KerstDiner group with it, where it must be an admin, so that a dismiss can delete
         its message. This key is its only copy: no other leaf holds it. Its @username is in
         AnsibleSpecs secret-rotation/catalog.md."
-    kerstdiner-telegram-chat-ids: {kind: none}
     kubecoder-dev-telegram-bot-token: {kind: "copy:eso/prd/kubecoder/dev/bot-token#token"}
-    kubecoder-dev-telegram-chat-ids: {kind: none}
     kubecoder-telegram-bot-token: {kind: "copy:eso/prd/kubecoder/prd/bot-token#token"}
-    kubecoder-telegram-chat-ids: {kind: none}
     pilot-app-dev-pvginkel-token:
       kind: manual
       args: {"type":"notification-bridge-token"}
@@ -714,8 +709,8 @@ eso/prd/pilot/prd/status-matrix-mqtt:
   keys:
     username: {kind: none}
   notes: "The status-matrix glue's broker user pilot-status-matrix (username); its bcrypt hash is
-    the pilot-status-matrix line of HomelabAppsDeploy mosquitto/config/prd/values.yaml, which the
-    broker reads only on a restart of mosquitto-prd/deployment/mosquitto."
+    the pilot-status-matrix line of HomelabAppsDeploy mosquitto/config/prd/values.yaml, and the
+    sync of a changed line restarts the broker."
 
 eso/prd/pilot/prd/sync:
   kind: random
@@ -764,12 +759,6 @@ eso/prd/postgres-pas/terraform-admin:
   keys:
     username: {kind: none}
 
-eso/prd/prometheus/prd/healthchecks:
-  kind: manual
-  interval: never
-  activate: none
-  notes: "the ping URL is the check"
-
 eso/prd/prometheus/prd/notifications:
   kind: copy:eso/prd/notifications/prd/registrations#alertmanager-token
   activate: eso
@@ -782,9 +771,8 @@ eso/prd/prometheus/prd/telegram:
   keys:
     bot_token:
       notes: "Alertmanager's own bot (slice 018), neither the Jenkins nor the telegram-mcp bot:
-        posts alerts in the chat of chat_id. Its @username is in AnsibleSpecs
-        secret-rotation/catalog.md."
-    chat_id: {kind: none}
+        posts alerts in the chat that PlatformAddOnsDeploy prometheus/config/prd/values.yaml gives
+        its receiver telegram-direct. Its @username is in AnsibleSpecs secret-rotation/catalog.md."
 
 eso/prd/recipe-import/prd/openai:
   kind: manual
@@ -862,9 +850,9 @@ eso/prd/telegram-mcp/prd/telegram:
   activate: auto
   keys:
     bot-token:
-      notes: "The telegram-mcp bot, for IntercomServer: broadcasts to every chat in chat-ids. Its
+      notes: "The telegram-mcp bot, for IntercomServer: broadcasts to every chat that
+        HomelabAppsDeploy telegram-mcp/config/prd/values.yaml lists as telegram.chatIds. Its
         @username is in AnsibleSpecs secret-rotation/catalog.md."
-    chat-ids: {kind: none}
 
 eso/prd/trello-mcp/prd/trello:
   kind: random
@@ -942,12 +930,13 @@ iac/tf-backend:
   interval: 365d
   activate: none
   keys:
-    age_public_key: {kind: none}
     age_secret_key:
       kind: external
-      notes: "The age key of every Terraform state, one pair with age_public_key. Ansible
-        docs/runbooks/iac-agent.md, State encryption keypair: encrypt to old and new, let applies
-        rewrite every state, drop the old; then both keys' copies in the KubeCoder catalog bags."
+      notes: "The age key of every Terraform state. Its public half is in the settings of all that
+        encrypt: ArgoCDDeploy, KubeCoderDeploy, srviac's /etc/iac/secrets.yaml, Ansible
+        scripts/tf-backend.sh. Ansible docs/runbooks/iac-agent.md, State encryption keypair: encrypt
+        to old and new, let applies rewrite every state, drop the old; then this key's copies in the
+        KubeCoder catalog bags."
     github_token:
       args: {"type":"github-pat"}
       notes: "The break-glass terraform-backend-git on the operator workstation (Ansible
@@ -1000,12 +989,6 @@ jenkins/intercom-pipeline-oidc:
   args: {"realm":"homelab"}
   interval: 14d
   activate: none
-
-jenkins/iot-mqtt:
-  kind: manual
-  interval: never
-  activate: none
-  notes: "baked into flashed firmware with shared/wifi-iot"
 
 jenkins/iotsupport-pipeline-oidc:
   kind: keycloak-client

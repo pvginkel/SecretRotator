@@ -167,7 +167,6 @@
     "openai-api-key",
     "pilot-projects-token",
     "pilot-sync-token",
-    "tf-backend-age-public-key",
     "tf-backend-age-secret-key",
     "youtrack-mcp-token"
   ],
@@ -227,7 +226,6 @@
     "ssh-key-ansible",
     "ssh-key-homeassistant",
     "ssh-key-pve",
-    "tf-backend-age-public-key",
     "tf-backend-age-secret-key",
     "trello-api-key",
     "trello-bearer-token",
@@ -268,8 +266,7 @@
     "api_key"
   ],
   "eso/prd/newsfilter/prd/telegram": [
-    "bot-token",
-    "chat-ids"
+    "bot-token"
   ],
   "eso/prd/notifications/prd/ntfy-auth": [
     "bridge-hash",
@@ -283,13 +280,10 @@
     "alertmanager-token",
     "jenkins-token",
     "kerstdiner-telegram-bot-token",
-    "kerstdiner-telegram-chat-ids",
     "kerstdiner-token",
     "kubecoder-dev-telegram-bot-token",
-    "kubecoder-dev-telegram-chat-ids",
     "kubecoder-dev-token",
     "kubecoder-telegram-bot-token",
-    "kubecoder-telegram-chat-ids",
     "kubecoder-token",
     "pilot-app-dev-pvginkel-token",
     "pilot-app-mvdbovenkamp-token",
@@ -331,15 +325,11 @@
     "password",
     "username"
   ],
-  "eso/prd/prometheus/prd/healthchecks": [
-    "ping_url"
-  ],
   "eso/prd/prometheus/prd/notifications": [
     "token"
   ],
   "eso/prd/prometheus/prd/telegram": [
-    "bot_token",
-    "chat_id"
+    "bot_token"
   ],
   "eso/prd/recipe-import/prd/openai": [
     "api_key"
@@ -366,8 +356,7 @@
     "salt"
   ],
   "eso/prd/telegram-mcp/prd/telegram": [
-    "bot-token",
-    "chat-ids"
+    "bot-token"
   ],
   "eso/prd/trello-mcp/prd/trello": [
     "api-key",
@@ -411,7 +400,6 @@
     "token"
   ],
   "iac/tf-backend": [
-    "age_public_key",
     "age_secret_key",
     "github_token"
   ],
@@ -427,9 +415,6 @@
   "jenkins/intercom-pipeline-oidc": [
     "client_id",
     "client_secret"
-  ],
-  "jenkins/iot-mqtt": [
-    "password"
   ],
   "jenkins/iotsupport-pipeline-oidc": [
     "client_id",

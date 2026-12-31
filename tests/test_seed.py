@@ -8,12 +8,15 @@ store-keys.json maps each leaf to its data key names (no values): the value-blin
 Grafana token (slice 046), the two Notifications leaves, which the operator seeds at the
 platform's go-live (slice 065), the Jenkins adapter's leaf, which the operator seeds at its
 go-live (slice 066), and rotator/operator-password, which the operator enters before its first
-renewal. A leaf added to the seed is added there with its key names. On 2026-12-31 it
-held every key name of the live mount but one: jenkins-mcp's leaf held `authorization`, which its
-`user` and `token` replace before the go-live."""
+renewal. A leaf added to the seed is added there with its key names. On 2026-12-31 the
+live mount held these beyond it: `authorization` of jenkins-mcp's leaf, which its `user` and `token`
+replace before the go-live, and what leaves OpenBao, being no secret or read by nothing: the leaves
+eso/prd/prometheus/prd/healthchecks and jenkins/iot-mqtt, six keys with Telegram chat ids, and the
+Terraform states' age public key with its two copies in the KubeCoder catalogs."""
 
 import datetime
 import json
+import re
 import tempfile
 from pathlib import Path
 
@@ -25,7 +28,7 @@ from secret_rotator import annotate as ann
 from secret_rotator import audit as aud
 from secret_rotator import cli, registry
 from secret_rotator.cluster import Cluster
-from secret_rotator.contract import MAX_VALUE_BYTES, dump_entry, is_scheduled
+from secret_rotator.contract import MAX_VALUE_BYTES, NONE, copy_target, dump_entry, is_scheduled
 from secret_rotator.kinds.manual import TYPES
 from secret_rotator.kinds.terraform.steps import Keeper, keeper_file
 from secret_rotator.plan import make
@@ -314,6 +317,33 @@ PRD = {
 }
 
 
+# The names of the keys that hold a user name or a client id, which OpenBao keeps beside their
+# secret. The id the rotator logs in to OpenBao with is a client id under AppRole's name for one.
+KEPT = re.compile(r"(.+[-_])?(user|username|client[-_]id)")
+ROTATOR_ID = ("iac/rotator-approle", "role_id")
+
+
+def misplaced(entries) -> list[str]:
+    """Each key of kind none that is neither a user name nor a client id, and each copy of one."""
+    lines = []
+    for leaf, by_key in entries.items():
+        for key, fields in by_key.items():
+            source = copy_target(fields["kind"])
+            holder, name = source or (leaf, key)
+            if entries[holder][name]["kind"] != NONE:
+                continue
+            if KEPT.fullmatch(name) or (holder, name) == ROTATOR_ID:
+                continue
+            what = f"is a copy of {holder}#{name}, which is" if source else "is"
+            lines.append(
+                f"{leaf}#{key} {what} of kind none and neither a user name nor a client id. A "
+                "secret takes the kind that renews it. Any other value belongs in the settings of "
+                "what reads it, not in OpenBao: config/<stage>/values.yaml of its deploy "
+                "repository, which has to be private for a chat id or a private URL."
+            )
+    return lines
+
+
 def audit_offline(keys_file: Path) -> tuple[int, list[str]]:
     lines: list[str] = []
     code = cli.main(["audit", "--keys", str(keys_file)], out=lines.append, environ={})
@@ -352,6 +382,57 @@ def test_the_seed_covers_exactly_the_stores_leaves_and_keys(seed, store, entries
     }
     for leaf, held in seed.leaves.items():
         assert set(held.keys) <= set(store[leaf]), leaf
+
+
+def test_no_key_is_none_but_a_user_name_or_a_client_id(entries):
+    refused = misplaced(entries)
+    assert not refused, "\n".join(refused)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "chat-ids",
+        "chat_id",
+        "kerstdiner-telegram-chat-ids",
+        "ping_url",
+        "age_public_key",
+        "role_id",
+        "username_url",
+        "client_id_issuer",
+        "superuser",
+    ],
+)
+def test_any_other_key_of_kind_none_is_refused_and_so_is_its_copy(key):
+    leaf, bag = "eso/prd/app/prd/config", "eso/prd/kubecoder/prd/catalog"
+    lines = misplaced(
+        {
+            leaf: {key: {"kind": "none"}, "token": {"kind": "random"}},
+            bag: {"app-username": {"kind": f"copy:{leaf}#{key}"}},
+        }
+    )
+    assert [line.split(" and neither")[0] for line in lines] == [
+        f"{leaf}#{key} is of kind none",
+        f"{bag}#app-username is a copy of {leaf}#{key}, which is of kind none",
+    ]
+    assert all("config/<stage>/values.yaml of its deploy repository" in line for line in lines)
+
+
+@pytest.mark.parametrize(
+    ("leaf", "key"),
+    [
+        ("eso/prd/app/prd/config", "user"),
+        ("eso/prd/app/prd/config", "admin-user"),
+        ("eso/prd/app/prd/config", "username"),
+        ("eso/prd/app/prd/config", "mosquitto-username"),
+        ("eso/prd/app/prd/config", "client_id"),
+        ("eso/prd/app/prd/config", "iotsupport-agent-client-id"),
+        ROTATOR_ID,
+    ],
+)
+def test_a_user_name_and_a_client_id_may_be_none_and_be_copied_under_any_name(leaf, key):
+    copy = {"copied": {"kind": f"copy:{leaf}#{key}"}}
+    assert misplaced({leaf: {key: {"kind": "none"}}, "eso/prd/other/prd/config": copy}) == []
 
 
 def test_the_keys_that_take_a_default_a_key_added_to_their_leaf_would_take_too(seed, store):
@@ -399,7 +480,6 @@ def test_the_per_key_cadences_of_ruling_q1(entries):
             "token": ("manual", "365d"),
         },
         "iac/tf-backend": {
-            "age_public_key": ("none", None),
             "age_secret_key": ("external", "365d"),
             "github_token": ("manual", "365d"),
         },
@@ -562,8 +642,6 @@ def test_the_never_keys_that_stay_until_their_cards_land(entries):
         ("jenkins/mydownloads-android-keystore", "password", "manual"),
         ("jenkins/recipe-import-android-keystore", "password", "manual"),
         ("jenkins/scantopdf-android-keystore", "password", "manual"),
-        ("eso/prd/prometheus/prd/healthchecks", "ping_url", "manual"),
-        ("jenkins/iot-mqtt", "password", "manual"),
         ("shared/samba/users", "mvdbovenkamp", "manual"),
         ("shared/jenkins/admin-password", "password", "manual"),
         *ON_HOLD,
@@ -682,10 +760,7 @@ def test_the_notifications_leaves_mint_their_tokens_and_hold_or_copy_the_bots_ke
     assert got == {
         **{key: ("random", "14d", rollout) for key in tokens},
         **{key: (f"copy:{source}", None, rollout) for key, source in copies.items()},
-        "kubecoder-telegram-chat-ids": ("none", None, None),
-        "kubecoder-dev-telegram-chat-ids": ("none", None, None),
         "kerstdiner-telegram-bot-token": ("manual", "365d", rollout),
-        "kerstdiner-telegram-chat-ids": ("none", None, None),
         "pilot-app-pvginkel-token": ("manual", "365d", rollout),
         "pilot-app-mvdbovenkamp-token": ("manual", "365d", rollout),
         "pilot-app-dev-pvginkel-token": ("manual", "365d", rollout),
