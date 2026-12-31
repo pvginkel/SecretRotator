@@ -39,6 +39,7 @@ terraform = "secret_rotator.kinds.terraform:Terraform"
 rgw-admin = "secret_rotator.kinds.rgw_admin:RgwAdmin"
 cephx = "secret_rotator.kinds.cephx:Cephx"
 ssh-key = "secret_rotator.kinds.ssh_key:SshKey"
+operator-password = "secret_rotator.kinds.operator_password:OperatorPassword"
 external = "secret_rotator.kinds.external:External"
 
 [tool.poetry]

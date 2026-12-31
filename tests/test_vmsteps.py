@@ -57,7 +57,9 @@ from secret_rotator.vmsteps import (
     DEV_VM,
     PVE_BOUND,
     RESOURCES,
+    Guest,
     Pve,
+    Unreached,
     VmStart,
     location_name,
     started_name,
@@ -683,6 +685,100 @@ class TestTheGuestAgent:
         assert world.vm.status == "stopped" and world.journal == []
         assert world.recorder.failures() == []
         assert flight_of(world.bao, LEAF) is None and state_of(world.bao, LEAF) == LeafState()
+
+
+class TestACommandInAVm:
+    """Pve.guest_exec."""
+
+    GUEST = Guest(DEV_VM, "pve", 919, "running", 60)
+
+    def played(self, code, output):
+        """A client whose node answers so, and the calls it gets."""
+        calls = []
+
+        class Node:
+            bound = PVE_BOUND
+
+            def run(self, host, remote, stdin):
+                calls.append((host, remote, stdin))
+                return Ran(code, output)
+
+        return Pve(Node()), calls
+
+    def exec(self, pve, stdin="SECRET\n"):
+        return pve.guest_exec(
+            self.GUEST, ("cat", "-"), stdin, "cat in it", lambda text: text.replace("SECRET", "***")
+        )
+
+    @pytest.mark.parametrize("stdin", ["SECRET\n", ""])
+    def test_it_runs_on_the_vm_s_node_bounded_a_secret_on_its_stdin_alone(self, stdin):
+        answer = (
+            'a warning of qm\n{\n   "exitcode" : 0,\n   "exited" : 1,\n   "out-data" : "o"\n}\n'
+        )
+        pve, calls = self.played(0, answer)
+        assert self.exec(pve, stdin) == "o"
+        ((host, remote, given),) = calls
+        assert (host, given) == ("pve", stdin)
+        assert " ".join(remote) == (
+            f"sudo -n qm guest exec 919 --timeout 60{' --pass-stdin 1' if stdin else ''} -- "
+            f"timeout 50 cat -"
+        )
+
+    @pytest.mark.parametrize(
+        ("code", "output", "failed", "error", "technical"),
+        [
+            (
+                255,
+                "SECRET\nVM 919 not running: SECRET",
+                Unreached,
+                "qm guest exec 919 on pve exited 255: VM 919 not running: ***",
+                "***\nVM 919 not running: ***",
+            ),
+            (
+                None,
+                "",
+                Unreached,
+                "qm guest exec 919 on pve did not finish within 360 s",
+                "",
+            ),
+            (
+                0,
+                "SECRET, no JSON",
+                StepFailed,
+                "cat in it: qm printed no answer of the guest agent",
+                "***, no JSON",
+            ),
+            (0, '{"pid": 4242}', StepFailed, "cat in it did not finish within 60 s", ""),
+            (
+                0,
+                '{"exited": 1, "exitcode": 124}',
+                StepFailed,
+                "cat in it did not finish within 50 s",
+                "",
+            ),
+            (
+                0,
+                '{"exited": 1, "exitcode": 1, "out-data": "SECRET", "err-data": "x\\nno SECRET"}',
+                StepFailed,
+                "cat in it exited 1: no ***",
+                "x\nno ***",
+            ),
+            (
+                0,
+                '{"exited": 1, "exitcode": 0, "out-data": "SECRET", "out-truncated": 1}',
+                StepFailed,
+                "cat in it printed more than the guest agent passes on",
+                "",
+            ),
+        ],
+    )
+    def test_a_failure_says_whose_it_is_with_the_secrets_taken_out(
+        self, code, output, failed, error, technical
+    ):
+        pve, _ = self.played(code, output)
+        with pytest.raises(StepFailed) as e:
+            self.exec(pve)
+        assert (type(e.value), e.value.error, e.value.technical) == (failed, error, technical)
 
 
 class TestWhereTheVmRuns:

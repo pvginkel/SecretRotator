@@ -35,6 +35,7 @@ DESIGN_6_KINDS = {
     "jenkins-job-token",
     "step-ca-password",
     "ssh-key",
+    "operator-password",
 }
 
 

@@ -1210,6 +1210,13 @@ rotator/ssh-key/credentials:
     and nothing more, repository access only pvginkel/Ansible. It commits the ansible user's new
     public key to ansible/roles/bootstrap/files/ansible.pub on main."
 
+# The operator's own Linux account's password. Only the operator's entry in OpenBao's web interface
+# makes the leaf, holding the present password: a failed renewal sets back what it holds.
+rotator/operator-password:
+  kind: operator-password
+  interval: 365d
+  activate: none
+
 # OpenBao's own OIDC login client: the openbao role reads its secret from here, and its rotation
 # writes it into auth/oidc/config.
 rotator/oidc-auth-client:

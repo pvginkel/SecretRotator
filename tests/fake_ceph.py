@@ -10,7 +10,8 @@ import datetime
 import json
 import struct
 
-from secret_rotator.kinds.cephx.ceph import CEPH, GUEST_BOUND, PROOF, new_key
+from secret_rotator.kinds.cephx.ceph import CEPH, PROOF, new_key
+from secret_rotator.vmsteps import GUEST_BOUND
 
 FSID = "6f0b3c1e-2d4a-4b8e-9c71-0a5d3e2f1b44"
 TIMEOUT = ("timeout", str(GUEST_BOUND))

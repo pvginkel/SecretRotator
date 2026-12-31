@@ -46,6 +46,7 @@ from secret_rotator.kinds.k8s_sa_token import K8sSaToken
 from secret_rotator.kinds.keycloak_client import KeycloakClient
 from secret_rotator.kinds.kubecoder_client import KubeCoderClient
 from secret_rotator.kinds.manual import TYPES, Manual, load_type
+from secret_rotator.kinds.operator_password import OperatorPassword
 from secret_rotator.kinds.pve_root_password import PveRootPassword
 from secret_rotator.kinds.random import Random
 from secret_rotator.kinds.rgw_admin import RgwAdmin
@@ -152,6 +153,7 @@ class TestTheRegistry:
             "rgw-admin",
             "cephx",
             "ssh-key",
+            "operator-password",
             "external",
         }
         assert isinstance(KINDS["random"], Random) and isinstance(KINDS["manual"], Manual)
@@ -176,6 +178,7 @@ class TestTheRegistry:
         assert isinstance(KINDS["rgw-admin"], RgwAdmin)
         assert isinstance(KINDS["cephx"], Cephx)
         assert isinstance(KINDS["ssh-key"], SshKey)
+        assert isinstance(KINDS["operator-password"], OperatorPassword)
 
     @pytest.mark.parametrize(
         ("found", "problem"),

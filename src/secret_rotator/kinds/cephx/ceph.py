@@ -1,5 +1,5 @@
 """Ceph as the cephx kind reaches it (slice 061 ruling D2): over SSH as ansible to the PVE node one
-of the cluster's Ceph VMs runs on (vmsteps.Pve), then `sudo -n qm guest exec` into that VM, whose
+of the cluster's Ceph VMs runs on, then `sudo -n qm guest exec` into that VM (vmsteps.Pve), whose
 guest agent runs microceph's ceph CLI as root with the cluster's admin keyring; the rotator has no
 Ceph identity of its own. sudo logs each command line on the PVE node, so a key never rides one: it
 goes in on the command's standard input and comes back in its output, and no text this module
@@ -18,15 +18,12 @@ from pathlib import Path
 
 import yaml
 
-from secret_rotator.ansiblesteps import ANSIBLE_DIR, Ran
+from secret_rotator.ansiblesteps import ANSIBLE_DIR
 from secret_rotator.cluster import Ref
 from secret_rotator.model import StepFailed
-from secret_rotator.vmsteps import DEV_VM, RUNNING, Pve, Unnamed, said
+from secret_rotator.vmsteps import DEV_VM, RUNNING, Pve, Unnamed, Unreached
 
 CEPH = ("microceph.ceph",)
-QM_BOUND = 60  # seconds qm waits for the command in the VM
-GUEST_BOUND = 50  # seconds timeout(1) lets the command run in the VM, within QM_BOUND
-TIMED_OUT = 124  # timeout(1)'s exit code
 # A run of base64 as long as a cephx key: cut out of every text this module reports.
 KEY_LIKE = re.compile(r"[A-Za-z0-9+/]{38,}={0,2}")
 AES = 1  # CEPH_CRYPTO_AES: kernel clients before Linux 7.0 take no other cipher
@@ -128,19 +125,6 @@ def _ip(addr: str) -> str:
         return addr
 
 
-def _answer(output: str) -> dict | None:
-    """qm's JSON answer, which it prints pretty from a line of its own; ssh merges in what sudo
-    and qm warn on stderr."""
-    start = re.search(r"^\{", output, re.MULTILINE)
-    if start is None:
-        return None
-    try:
-        answer, _ = json.JSONDecoder().raw_decode(output, start.start())
-    except ValueError:
-        return None
-    return answer if isinstance(answer, dict) else None
-
-
 class Ceph:
     """A Site's Ceph, through the guest agent of the first of its VMs that runs and answers. A VM
     the PVE cluster does not list, one that is stopped, or one that qm does not reach, is passed
@@ -213,38 +197,8 @@ class Ceph:
             if guest.status != RUNNING:
                 failures.append(f"{name} is {guest.status}")
                 continue
-            passing = ("--pass-stdin", "1") if stdin else ()
-            remote = (
-                *("sudo", "-n", "qm", "guest", "exec", str(guest.vmid)),
-                *("--timeout", str(QM_BOUND), *passing, "--"),
-                *("timeout", str(GUEST_BOUND), *command),
-            )
-            ran = self.pve.ssh.run(guest.node, remote, stdin)
-            if ran.code != 0:
-                quiet = Ran(ran.code, redact(ran.output))
-                failures.append(
-                    f"qm guest exec {guest.vmid} on {guest.node} {said(quiet, self.pve.ssh.bound)}"
-                )
-                continue
-            return self._out(ran.output, f"{what} in {name}")
+            try:
+                return self.pve.guest_exec(guest, command, stdin, f"{what} in {name}", redact)
+            except Unreached as e:
+                failures.append(e.error)
         raise StepFailed(f"no Ceph VM of {self.site.cluster} answers: {'; '.join(failures)}")
-
-    @staticmethod
-    def _out(output: str, what: str) -> str:
-        """The command's standard output from qm's answer; its failure raised with its standard
-        error alone."""
-        answer = _answer(output)
-        if answer is None:
-            raise StepFailed(f"{what}: qm printed no answer of the guest agent", redact(output))
-        if not answer.get("exited"):
-            raise StepFailed(f"{what} did not finish within {QM_BOUND} s")
-        err = redact(answer.get("err-data") or "").strip()
-        code = answer.get("exitcode")
-        if code == TIMED_OUT:
-            raise StepFailed(f"{what} did not finish within {GUEST_BOUND} s", err)
-        if code != 0:
-            last = f": {err.splitlines()[-1]}" if err else ""
-            raise StepFailed(f"{what} exited {code}{last}", err)
-        if answer.get("out-truncated"):
-            raise StepFailed(f"{what} printed more than the guest agent passes on")
-        return answer.get("out-data") or ""

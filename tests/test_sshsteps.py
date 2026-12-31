@@ -16,7 +16,15 @@ import pytest
 from secret_rotator.model import StepFailed, value_name
 from secret_rotator.openbao import Version
 from secret_rotator.plan import StepFactory, Target
-from secret_rotator.sshsteps import CHPASSWD, KNOWN_HOSTS, REACH, Ssh, SshSetPassword
+from secret_rotator.sshsteps import (
+    CHPASSWD,
+    KNOWN_HOSTS,
+    LONGEST,
+    REACH,
+    Ssh,
+    SshSetPassword,
+    unfit,
+)
 
 FAKE = str(Path(__file__).with_name("fake_ssh.py"))
 LEAF = "iac/proxmox"
@@ -241,6 +249,17 @@ class TestTheFailures:
         ):
             step(tmp_path).undo(Ctx(held={LEAF: {KEY: value}}))
         assert calls(tmp_path) == []
+
+    def test_one_longer_than_chpasswd_takes_is_refused_before_ssh_runs(self, tmp_path):
+        # chpasswd took 511 bytes and refused 512 (Ubuntu 25.10, tried 2026-12-31).
+        assert unfit("x" * LONGEST) is None and unfit("a") is None
+        value = "é" * 256
+        with pytest.raises(StepFailed) as refused:
+            step(tmp_path).run(Ctx(staged={value_name(KEY): value}))
+        assert refused.value.error == (
+            "the new password is longer than 511 bytes: refused for chpasswd"
+        )
+        assert not refused.value.landed and calls(tmp_path) == []
 
     def test_no_ca_file_or_no_ssh_fails_the_step_not_landed(self, tmp_path):
         absent = Ssh(tmp_path / "absent", (sys.executable, FAKE, str(tmp_path)))

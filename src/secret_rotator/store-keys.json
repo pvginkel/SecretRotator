@@ -516,6 +516,9 @@
   "rotator/oidc-auth-client": [
     "client_secret"
   ],
+  "rotator/operator-password": [
+    "password"
+  ],
   "rotator/ssh-key/credentials": [
     "token"
   ],

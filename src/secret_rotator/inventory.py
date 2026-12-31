@@ -1,9 +1,9 @@
 """Ansible's prd inventory, the one place that names the hosts the rotator reaches by group: the
-PVE cluster's nodes, and the hosts that hold the Ansible SSH key by how they are reached (Ansible
-slice 060's ruling D2), which the rotation playbook plays too. It is read anew for each plan and
-each lookup of a VM, so a host added to a group is in the next one. Where a VM runs is never read
-here (Ansible slice 060's ruling A1). A plan that goes by a group it does not have is refused
-(plan.build)."""
+PVE cluster's nodes, the hosts that hold the Ansible SSH key by how they are reached (Ansible
+slice 060's ruling D2), which the rotation playbook plays too, and the hosts the operator's own
+Linux account is on. It is read anew for each plan and each lookup of a VM, so a host added to a
+group is in the next one. Where a VM runs is never read here (Ansible slice 060's ruling A1). A plan
+that goes by a group it does not have is refused (plan.build)."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -18,6 +18,8 @@ PROXMOX = "proxmox"  # the PVE cluster's nodes
 ALWAYS_UP = "ansible_key_always_up"  # hold the key, reached over SSH
 # Hold the key too: the VMs that may be off, reached through their PVE node's guest agent.
 MAY_BE_OFF = "ansible_key_may_be_off"
+# Have the operator's own Linux account, whose password operator-password sets on each.
+OPERATOR_PASSWORD = "operator_password"
 
 
 class InventoryError(Exception):

@@ -15,3 +15,8 @@ all:
         ansible_key_may_be_off:
           hosts:
             srvk8sdev:
+    operator_password:
+      hosts:
+        srvk8sdev:
+      children:
+        proxmox:

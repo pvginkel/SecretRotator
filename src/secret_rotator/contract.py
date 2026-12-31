@@ -73,6 +73,7 @@ KINDS: dict[str, KindSpec] = {
     "jenkins-job-token": KindSpec(ONE),
     "step-ca-password": KindSpec(ONE),
     "ssh-key": KindSpec(ONE),
+    "operator-password": KindSpec(frozenset({"password"})),
 }
 
 

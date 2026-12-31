@@ -1,11 +1,12 @@
 """The generic SSH steps of design §4.2. ssh.set_password: one user's password on one host, set by
-`sudo -n chpasswd` over SSH. The rotator logs in the way Ansible does from the iac container: as
-ansible, with the Ansible key (ansiblekey), the host key checked against the homelab SSH host CA.
-The password goes to chpasswd on its stdin, never on a command line, and no detail or error carries
-it. ssh.keygen: a new ed25519 keypair for a plan's key. ssh.key_copy: srviac's own copy of the
-Ansible key switched to the new private half, and back by its undo. No detail or error of theirs
-carries a private half."""
+`sudo -n chpasswd` over SSH; SetPassword is what a set by another way shares with it. The rotator
+logs in the way Ansible does from the iac container: as ansible, with the Ansible key (ansiblekey),
+the host key checked against the homelab SSH host CA. The password goes to chpasswd on its stdin,
+never on a command line, and no detail or error carries it. ssh.keygen: a new ed25519 keypair for a
+plan's key. ssh.key_copy: srviac's own copy of the Ansible key switched to the new private half, and
+back by its undo. No detail or error of theirs carries a private half."""
 
+import abc
 import base64
 import hashlib
 import shlex
@@ -29,6 +30,7 @@ LOGIN = "ansible"
 COMMAND = ("ssh",)
 CHPASSWD = ("sudo", "-n", "chpasswd")
 REACH = ("sudo", "-n", "true")
+LONGEST = 511  # bytes: chpasswd refuses a longer password, which crypt(3) does not hash
 CONNECT_TIMEOUT = 15  # seconds
 RUN_BOUND = 60  # seconds
 
@@ -88,26 +90,24 @@ class Ssh:
         return Ran(done.returncode, done.stdout)
 
 
-class SshSetPassword(Step):
-    """Sets one user's password on one host to the new value staged for the plan's key, by
-    `sudo -n chpasswd` over SSH, the user and password on its stdin. Nothing verifies it (design
-    §4.2); a re-run sets it again.
+class SetPassword(Step):
+    """Sets one user's password on one host to the new value staged for the plan's key, by chpasswd,
+    the user and password on its stdin; a subclass says how the host is reached. Nothing verifies it
+    (design §4.2); a re-run sets it again.
 
-    Its run first reaches the host as the set does, by `sudo -n true`: a failure there (ssh, the
-    CA file, the connection, the host key, the login, sudo) ran no chpasswd, so it reports the set
-    not landed and a rollback leaves the host alone. Any failure after that counts as landed.
+    Its run first reaches the host as the set does (reach): a failure there ran no chpasswd, so it
+    reports the set not landed and a rollback leaves the host alone. Any failure after that counts
+    as landed.
 
     Its undo sets back the password the leaf's key holds, read from KV when it runs: the plan puts
     the step before kv.write, whose undo a rollback runs first, so KV holds the password from
     before the plan again."""
 
-    type = "ssh.set_password"
     mutates = True
     logs_in = True
 
-    def __init__(self, ssh: Ssh, host: str, user: str, leaf: str, key: str):
-        super().__init__(f"ssh.set_password:{user}@{host}", f"set {user}'s password on {host}")
-        self.ssh = ssh
+    def __init__(self, host: str, user: str, leaf: str, key: str):
+        super().__init__(f"{self.type}:{user}@{host}", f"set {user}'s password on {host}")
         self.host = host
         self.user = user
         self.leaf = leaf
@@ -119,10 +119,10 @@ class SshSetPassword(Step):
             raise StepFailed("no new password is staged", landed=False)
         _refuse(new, "the new password")
         try:
-            self._call(REACH, "", "")
+            self.reach()
         except StepFailed as e:
             raise not_landed(e) from e
-        self._call(CHPASSWD, f"{self.user}:{new}\n", new)
+        self._chpasswd(f"{self.user}:{new}\n", new)
         return f"{self.user}'s password set on {self.host}"
 
     def undo(self, ctx: Context) -> str:
@@ -131,8 +131,34 @@ class SshSetPassword(Step):
         if old is None:
             raise StepFailed(f"{self.leaf} holds no {self.key} to set back")
         _refuse(old, f"the password {self.leaf} holds")
-        self._call(CHPASSWD, f"{self.user}:{old}\n", old)
+        self._chpasswd(f"{self.user}:{old}\n", old)
         return f"{self.user}'s password on {self.host} set back to the one {self.leaf} holds"
+
+    @abc.abstractmethod
+    def reach(self) -> None:
+        """Runs `true` on the host as the set runs chpasswd; a StepFailed says what keeps it from
+        that."""
+
+    @abc.abstractmethod
+    def _chpasswd(self, stdin: str, password: str) -> None:
+        """Runs chpasswd on the host with the stdin; no text of its failure has the password."""
+
+
+class SshSetPassword(SetPassword):
+    """The set over SSH, by `sudo -n chpasswd`. What keeps it from the host, so that the set did not
+    land: ssh, the CA file, the connection, the host key, the login or sudo."""
+
+    type = "ssh.set_password"
+
+    def __init__(self, ssh: Ssh, host: str, user: str, leaf: str, key: str):
+        super().__init__(host, user, leaf, key)
+        self.ssh = ssh
+
+    def reach(self) -> None:
+        self._call(REACH, "", "")
+
+    def _chpasswd(self, stdin: str, password: str) -> None:
+        self._call(CHPASSWD, stdin, password)
 
     def _call(self, remote: tuple[str, ...], stdin: str, password: str) -> None:
         ran = self.ssh.run(self.host, remote, stdin)
@@ -146,11 +172,18 @@ class SshSetPassword(Step):
             raise StepFailed(f"{' '.join(remote)} on {self.host} exited {ran.code}{said}", output)
 
 
-def _refuse(password: str, what: str) -> None:
+def unfit(password: str) -> str | None:
+    """Why chpasswd does not take the password; None when it does."""
     if not password or "\n" in password:
-        raise StepFailed(
-            f"{what} is empty or more than one line: refused for chpasswd", landed=False
-        )
+        return "is empty or more than one line"
+    if len(password.encode()) > LONGEST:
+        return f"is longer than {LONGEST} bytes"
+    return None
+
+
+def _refuse(password: str, what: str) -> None:
+    if why := unfit(password):
+        raise StepFailed(f"{what} {why}: refused for chpasswd", landed=False)
 
 
 def public_name(key: str) -> str:

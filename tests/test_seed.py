@@ -6,8 +6,9 @@ store-keys.json maps each leaf to its data key names (no values): the value-blin
 2026-10-04 after slice 044's cutover, plus the rotator's own leaves and markers (catalog
 § rotator/), jenkins/grafana-api, which the store holds once the operator stores Jenkins'
 Grafana token (slice 046), the two Notifications leaves, which the operator seeds at the
-platform's go-live (slice 065), and the Jenkins adapter's leaf, which the operator seeds at its
-go-live (slice 066). A leaf added to the seed is added there with its key names. On 2026-12-31 it
+platform's go-live (slice 065), the Jenkins adapter's leaf, which the operator seeds at its
+go-live (slice 066), and rotator/operator-password, which the operator enters before its first
+renewal. A leaf added to the seed is added there with its key names. On 2026-12-31 it
 held every key name of the live mount but one: jenkins-mcp's leaf held `authorization`, which its
 `user` and `token` replace before the go-live."""
 

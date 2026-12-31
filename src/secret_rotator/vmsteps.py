@@ -7,13 +7,13 @@ until it is down, and every plan with a step on it and every nightly run tries a
 A VM is reached through the PVE cluster, never over SSH to itself, whose host certificate lapses
 while it is off: SSH as ansible to a PVE node, `sudo -n pvesh` there to find which node the VM is
 on, and `sudo -n qm` on that node to ask whether it runs and since when, to start it, to ping its
-guest agent and to shut it down. The node is looked up at each use: a VM moves between nodes. A
-start and a shutdown go by the node's own answer, since the cluster's list has the state the node
-last reported, up to ten seconds ago. The nodes are the Ansible inventory's (inventory), read at
-each lookup too: while it does not name them, a lookup fails as with no node answering. A VM the
-cluster does not list is absent, as a scratch VM is while the scratch stack does not exist, unless
-the list holds a VM without its name, as PVE lists those of a node that is offline: it then shows no
-VM absent."""
+guest agent, to run a command in the VM through it (Pve.guest_exec) and to shut it down. The node is
+looked up at each use: a VM moves between nodes. A start and a shutdown go by the node's own answer,
+since the cluster's list has the state the node last reported, up to ten seconds ago. The nodes are
+the Ansible inventory's (inventory), read at each lookup too: while it does not name them, a lookup
+fails as with no node answering. A VM the cluster does not list is absent, as a scratch VM is while
+the scratch stack does not exist, unless the list holds a VM without its name, as PVE lists those of
+a node that is offline: it then shows no VM absent."""
 
 import datetime
 import json
@@ -48,6 +48,9 @@ SHUTDOWN_TIMEOUT = 300  # seconds
 PVE_BOUND = SHUTDOWN_TIMEOUT + 60  # seconds: an ssh call to a node, a qm shutdown included
 BOOT_BOUND, BOOT_POLL = 900, 10  # seconds: a boot of microk8s and microceph
 RUNNING, STOPPED = "running", "stopped"
+QM_BOUND = 60  # seconds qm waits for a command in a VM
+GUEST_BOUND = 50  # seconds timeout(1) lets the command run in the VM, within QM_BOUND
+TIMED_OUT = 124  # timeout(1)'s exit code
 # Where a VM runs (location_name) that the cluster does not list, or that an undo leaves out.
 ABSENT = "absent"
 # A VM's uptime is read on its node and dated here once the answer has come: a VM reads as started
@@ -90,12 +93,30 @@ class Unnamed(StepFailed):
     one of them."""
 
 
+class Unreached(StepFailed):
+    """qm did not answer for a command in a VM: the VM is down, its guest agent does not run, or the
+    PVE node was not reached or lost."""
+
+
 def said(ran: Ran, bound: int) -> str:
     """How a command ended that did not exit 0, with its output's last line."""
     if ran.code is None:
         return f"did not finish within {bound} s"
     output = ran.output.strip()
     return f"exited {ran.code}" + (f": {output.splitlines()[-1]}" if output else "")
+
+
+def _answer(output: str) -> dict | None:
+    """The JSON answer of a qm guest exec, which qm prints pretty from a line of its own; ssh merges
+    in what sudo and qm warn on stderr."""
+    start = re.search(r"^\{", output, re.MULTILINE)
+    if start is None:
+        return None
+    try:
+        answer, _ = json.JSONDecoder().raw_decode(output, start.start())
+    except ValueError:
+        return None
+    return answer if isinstance(answer, dict) else None
 
 
 class Pve:
@@ -181,6 +202,48 @@ class Pve:
         except StepFailed as e:
             return f"its guest agent does not answer: {e.error}"
         return None
+
+    def guest_exec(
+        self,
+        guest: Guest,
+        command: Sequence[str],
+        stdin: str,
+        what: str,
+        redact: Callable[[str], str],
+    ) -> str:
+        """What the command prints on its standard output, run in the VM as root by its guest agent.
+        sudo logs the command line on the PVE node, so a secret goes in on stdin. what: the command
+        in the words of its failures; redact: takes the secrets out of every text a failure has.
+        Unreached where qm did not answer; any other failure is the command's own, with its standard
+        error alone."""
+        passing = ("--pass-stdin", "1") if stdin else ()
+        remote = (
+            *("sudo", "-n", "qm", "guest", "exec", str(guest.vmid)),
+            *("--timeout", str(QM_BOUND), *passing, "--"),
+            *("timeout", str(GUEST_BOUND), *command),
+        )
+        ran = self.ssh.run(guest.node, remote, stdin)
+        if ran.code != 0:
+            quiet = Ran(ran.code, redact(ran.output))
+            raise Unreached(
+                f"qm guest exec {guest.vmid} on {guest.node} {said(quiet, self.ssh.bound)}",
+                quiet.output,
+            )
+        answer = _answer(ran.output)
+        if answer is None:
+            raise StepFailed(f"{what}: qm printed no answer of the guest agent", redact(ran.output))
+        if not answer.get("exited"):
+            raise StepFailed(f"{what} did not finish within {QM_BOUND} s")
+        err = redact(answer.get("err-data") or "").strip()
+        code = answer.get("exitcode")
+        if code == TIMED_OUT:
+            raise StepFailed(f"{what} did not finish within {GUEST_BOUND} s", err)
+        if code != 0:
+            last = f": {err.splitlines()[-1]}" if err else ""
+            raise StepFailed(f"{what} exited {code}{last}", err)
+        if answer.get("out-truncated"):
+            raise StepFailed(f"{what} printed more than the guest agent passes on")
+        return answer.get("out-data") or ""
 
     def _call(self, guest: Guest, command: tuple[str, ...]) -> str:
         ran = self.ssh.run(guest.node, ("sudo", "-n", *command), "")
