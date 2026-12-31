@@ -490,7 +490,7 @@ eso/prd/kubecoder/prd/catalog:
         /run/secrets/ssh-key-homeassistant."
     ssh-key-pve:
       args: {"type":"ssh-private-key"}
-      notes: "Logs in as root on the PVE nodes pve, pve1 and pve2 and on the UDM Pro (router.home);
+      notes: "Logs in as root on every PVE node and on the UDM Pro (router.home);
         its public half is Ansible ansible/files/pve.pub (comment pve-root); the Ansible environment
         writes it to ~/.ssh/id_ed25519_pve."
     tf-backend-age-public-key: {kind: "copy:iac/tf-backend#age_public_key"}

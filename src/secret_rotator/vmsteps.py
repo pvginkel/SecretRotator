@@ -9,9 +9,11 @@ while it is off: SSH as ansible to a PVE node, `sudo -n pvesh` there to find whi
 on, and `sudo -n qm` on that node to ask whether it runs and since when, to start it, to ping its
 guest agent and to shut it down. The node is looked up at each use: a VM moves between nodes. A
 start and a shutdown go by the node's own answer, since the cluster's list has the state the node
-last reported, up to ten seconds ago. A VM the cluster does not list is absent, as a scratch VM is
-while the scratch stack does not exist, unless the list holds a VM without its name, as PVE lists
-those of a node that is offline: it then shows no VM absent."""
+last reported, up to ten seconds ago. The nodes are the Ansible inventory's (inventory), read at
+each lookup too: while it does not name them, a lookup fails as with no node answering. A VM the
+cluster does not list is absent, as a scratch VM is while the scratch stack does not exist, unless
+the list holds a VM without its name, as PVE lists those of a node that is offline: it then shows no
+VM absent."""
 
 import datetime
 import json
@@ -19,8 +21,10 @@ import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 from secret_rotator.ansiblesteps import Ran
+from secret_rotator.inventory import InventoryError, read
 from secret_rotator.model import Context, NoAnswer, Step, StepFailed, failure, wait
 from secret_rotator.openbao import OpenBao, OpenBaoError
 from secret_rotator.sshsteps import Ssh
@@ -28,8 +32,6 @@ from secret_rotator.state import LeftUp, State
 
 # The dev cluster's one VM, off by default (Ansible terraform/prd/vms.tf: on_boot = false).
 DEV_VM = "srvk8sdev"
-# The PVE cluster's nodes: Ansible ansible/inventories/prd/hosts.yml's proxmox group.
-PVE_NODES = ("pve", "pve1", "pve2")
 RESOURCES = (
     "sudo",
     "-n",
@@ -104,20 +106,28 @@ class Pve:
         self,
         ssh: Ssh | None = None,
         *,
-        nodes: Sequence[str] = PVE_NODES,
+        inventory: Path | None = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ):
         self.ssh = ssh or Ssh(bound=PVE_BOUND)
-        self.nodes = tuple(nodes)
+        self.inventory = inventory  # the Ansible inventory that names the nodes
         self.sleep = sleep
         self.clock = clock
+
+    def nodes(self) -> tuple[str, ...]:
+        """The cluster's nodes, as the inventory names them now; InventoryError when it does not."""
+        return read(self.inventory).nodes()
 
     def find(self, name: str) -> Guest | None:
         """The VM of that name, as the first node that answers lists the cluster's VMs; None when
         it lists none, Unnamed when that does not show that there is none."""
+        try:
+            nodes = self.nodes()
+        except InventoryError as e:
+            raise StepFailed(f"no PVE node to ask for {name}: {e}") from None
         failures = []
-        for node in self.nodes:
+        for node in nodes:
             ran = self.ssh.run(node, RESOURCES, "")
             if ran.code != 0:
                 failures.append(f"on {node} it {said(ran, self.ssh.bound)}")

@@ -37,7 +37,7 @@ from test_vmsteps import Clock
 from secret_rotator import annotate as ann
 from secret_rotator import nightly, registry
 from secret_rotator.ansiblekey import AnsibleKey
-from secret_rotator.ansiblesteps import ANSIBLE_DIR, Ansible
+from secret_rotator.ansiblesteps import Ansible
 from secret_rotator.audit import audit
 from secret_rotator.cluster import Cluster
 from secret_rotator.executor import Executor, Outcome
@@ -50,7 +50,6 @@ from secret_rotator.kinds.ssh_key import (
     REPO,
     SshKey,
 )
-from secret_rotator.kinds.ssh_key.hosts import INVENTORY, Hosts, hosts
 from secret_rotator.kinds.ssh_key.steps import Reach
 from secret_rotator.listing import credential
 from secret_rotator.model import Action, Finished, NoAnswer, Progress
@@ -58,7 +57,7 @@ from secret_rotator.plan import PlanError, make, of_leaf
 from secret_rotator.sshsteps import Ssh, generate, public_line
 from secret_rotator.switches import Switches
 from secret_rotator.telegram import Telegram
-from secret_rotator.vmsteps import Pve
+from secret_rotator.vmsteps import Pve, VmStart
 from secret_rotator.youtrack import YouTrack
 
 FAKE_PLAYBOOK = str(Path(__file__).with_name("fake_ansible_playbook.py"))
@@ -186,7 +185,12 @@ class World:
         self.clock = Clock()
         self.vm = FakeVm(DEV_VM, 919, "pve")
         self.pve_cluster = FakePve([self.vm])
-        self.pve = Pve(self.pve_cluster, sleep=self.clock.sleep, clock=self.clock.clock)
+        self.pve = Pve(
+            self.pve_cluster,
+            inventory=self.inventory,
+            sleep=self.clock.sleep,
+            clock=self.clock.clock,
+        )
         self.cluster = FakeCluster(catalog_objects())
 
     def estate(self):
@@ -310,24 +314,41 @@ class TestTheSeed:
     def test_an_arg_is_named(self):
         assert SshKey().args_problems({"hosts": ["pve"]}) == ["hosts: ssh-key takes no args"]
 
-    def test_the_registered_kind_reads_the_prd_inventory_of_the_checkout_playbooks_run_from(self):
-        assert isinstance(registry.load()[KIND], SshKey)
-        assert SshKey().inventory == INVENTORY == ANSIBLE_DIR / "inventories" / "prd" / "hosts.yml"
+    def test_the_registered_kind_reads_the_default_inventory_and_plays_the_repo_s_playbook(self):
+        kind = registry.load()[KIND]
+        assert isinstance(kind, SshKey) and kind.inventory is None
         assert PUBLIC == "ansible/roles/bootstrap/files/ansible.pub"
         assert PLAYBOOK == "playbooks/rotate-ansible-key.yml"
 
 
 class TestTheHosts:
-    def test_the_classes_are_the_two_groups_with_their_children_s_hosts_sorted(self, tmp_path):
-        path = tmp_path / "hosts.yml"
-        path.write_text(INVENTORY_TEXT)
-        assert hosts(path) == Hosts(ALWAYS_UP, MAY_BE_OFF)
+    def hosts(self, plan):
+        """The hosts the plan checks over SSH, and the VMs it starts."""
+        (reach,) = [s for s in plan.steps if isinstance(s, Reach)]
+        return reach.hosts, tuple(s.guest for s in plan.steps if isinstance(s, VmStart))
 
-    def test_an_inventory_without_one_of_the_groups_gives_no_plan(self, tmp_path):
+    def test_the_classes_are_the_two_groups_with_their_children_s_hosts_sorted(self, tmp_path):
+        assert self.hosts(World(tmp_path).plan()) == (ALWAYS_UP, MAY_BE_OFF)
+
+    def test_a_host_added_to_a_group_or_taken_out_is_so_in_the_next_plan(self, tmp_path):
         world = World(tmp_path)
-        world.inventory.write_text(INVENTORY_TEXT.split("        ansible_key_may_be_off:")[0])
-        with pytest.raises(PlanError, match=f"^{LEAF}: the Ansible inventory .* has no group "):
+        world.inventory.write_text(
+            INVENTORY_TEXT.replace("        wrkdev:\n", "        wrkdev2:\n").replace(
+                "            srvk8sdev:\n", ""
+            )
+        )
+        always_up = ("pve", "pve1", "srviac", "srvk8s1", "wrkdev2")
+        assert self.hosts(world.plan()) == (always_up, (SCRATCH,))
+
+    @pytest.mark.parametrize("group", ["ansible_key_always_up", "ansible_key_may_be_off"])
+    def test_an_inventory_without_one_of_the_groups_gives_no_plan(self, tmp_path, group):
+        world = World(tmp_path)
+        world.inventory.write_text(INVENTORY_TEXT.replace(f"{group}:", "renamed:"))
+        with pytest.raises(PlanError) as e:
             world.plan()
+        assert str(e.value) == (
+            f"{LEAF}: the Ansible inventory {world.inventory} has no group {group}"
+        )
 
     def test_an_inventory_it_cannot_read_gives_no_plan(self, tmp_path):
         world = World(tmp_path)

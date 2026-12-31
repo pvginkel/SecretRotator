@@ -15,6 +15,7 @@ from secret_rotator.cluster import Cluster, Derived, Ref, SecretRef, Workload
 from secret_rotator.contract import NONE, Activator, Entry, copy_target, entry_name, is_scheduled
 from secret_rotator.github import GitHub
 from secret_rotator.githubsteps import GitHubCommit, GitHubWebhook
+from secret_rotator.inventory import InventoryError
 from secret_rotator.jenkins import Jenkins
 from secret_rotator.jenkinssteps import JenkinsCredential, JenkinsJob, parse_job
 from secret_rotator.k8ssteps import ROLLOUT_BOUND, EsoSync, K8sRollout
@@ -122,12 +123,19 @@ class StepFactory:
         self.ansible = ansible or Ansible()
         self.ssh = ssh or Ssh()
         self.github = github or GitHub()
-        self.pve = pve or Pve()
+        self._pve = pve or Pve()
         self.ansible_key = ansible_key or AnsibleKey()
         # What the activation read from the cluster, for the leaf's consumers in the run state: the
         # ExternalSecrets it syncs and the workloads it derived; a named target is in an activate
         # already.
         self.consumers: list[str] = []
+
+    @property
+    def pve(self) -> Pve:
+        """The PVE cluster, for a plan that looks up a VM there: InventoryError, which refuses the
+        plan (build), when the inventory does not name its nodes."""
+        self._pve.nodes()
+        return self._pve
 
     def generate(
         self, key: str, *, length: int = DEFAULT_LENGTH, charset: str = URLSAFE
@@ -414,7 +422,7 @@ class Kind(Protocol):
 
     def plan(self, leaf: Target, ctx: PlanContext) -> list[Step]:
         """The whole plan but kv.stamp, built with ctx.steps; the same steps with the same ids
-        for the same Target."""
+        for the same Target. An InventoryError it raises refuses the plan (build)."""
 
 
 @dataclass(frozen=True)
@@ -496,7 +504,8 @@ def build(
     ansible_key: AnsibleKey | None = None,
 ) -> Plan:
     """The kind's plan of the Target; derived: a plan in flight's record of what it derived. A
-    vm.start of each VM a step of the kind's names (Step.vms) comes first, kv.stamp last."""
+    vm.start of each VM a step of the kind's names (Step.vms) comes first, kv.stamp last. An
+    Ansible inventory that cannot be read, or lacks a group the plan goes by, refuses the plan."""
     problems = [
         f"{entry_name(key)} args: {problem}"
         for key in leaf.keys
@@ -515,16 +524,18 @@ def build(
         pve=pve,
         ansible_key=ansible_key,
     )
-    planned = kind.plan(leaf, PlanContext(factory))
-    steps = [
-        *starts(factory.pve, planned),
-        *planned,
-        KvStamp(leaf.leaf, leaf.keys, tuple(factory.consumers)),
-    ]
+    try:
+        planned = kind.plan(leaf, PlanContext(factory))
+        if any(step.vms for step in planned):
+            planned = [*starts(factory.pve, planned), *planned]
+        description = kind.description(leaf)
+    except InventoryError as e:
+        raise PlanError(f"{leaf.leaf}: {e}") from None
+    steps = [*planned, KvStamp(leaf.leaf, leaf.keys, tuple(factory.consumers))]
     ids = [step.id for step in steps]
     if dupes := sorted({i for i in ids if ids.count(i) > 1}):
         raise PlanError(f"{leaf.leaf}: the {kind.name} plan repeats step id(s) {', '.join(dupes)}")
-    return Plan(leaf, tuple(steps), kind.ask(leaf), kind.description(leaf), factory.derived)
+    return Plan(leaf, tuple(steps), kind.ask(leaf), description, factory.derived)
 
 
 def make(

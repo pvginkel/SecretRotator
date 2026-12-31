@@ -1,6 +1,8 @@
 """The pve-root-password kind (design §6, §4.6) over the seed's iac/proxmox, the PVE root@pam
-password, and its copy in the KubeCoder catalog: the plan generates the password, sets it as root's
-on pve, pve1 and pve2, one ssh.set_password each, writes it and the copy, rolls the KubeCoder
+password, and its copy in the KubeCoder catalog: the nodes are the Ansible inventory's group
+proxmox, read for each plan, and an inventory that does not name them gives no plan; the plan
+generates the password, sets it as root's on every node, one ssh.set_password each, writes it and
+the copy, rolls the KubeCoder
 controller the copy's activate names and hands it to the operator for RoboForm (052 D3); the runs,
 which leave every node, the leaf and the copy on the new password; and the failures and Aborts
 before the show, whose rollback leaves every node on the password the leaf held."""
@@ -21,11 +23,11 @@ from secret_rotator import registry
 from secret_rotator.audit import audit
 from secret_rotator.cluster import Cluster
 from secret_rotator.executor import Abandon, Executor, Outcome
-from secret_rotator.kinds.pve_root_password import NODES, STORE, PveRootPassword
+from secret_rotator.kinds.pve_root_password import STORE, PveRootPassword
 from secret_rotator.listing import credential
-from secret_rotator.opsteps import ShowRequest
+from secret_rotator.opsteps import OperatorShow, ShowRequest
 from secret_rotator.plan import PlanError, make, of_leaf
-from secret_rotator.sshsteps import Ssh
+from secret_rotator.sshsteps import Ssh, SshSetPassword
 
 KINDS = registry.load()
 SEED = ann.load_seed(ann.DEFAULT_SEED)
@@ -37,6 +39,8 @@ COPY = "proxmox-password"
 ES = "kubecoder-prd/kubecoder-secret-catalog"
 CONTROLLER = "kubecoder-prd/deployment/kubecoder-controller"
 OLD = "SECRET-old-root-password"
+NODES = ("pve", "pve1", "pve2")
+INVENTORY_TEXT = "all: {children: {proxmox: {hosts: {pve: , pve1: , pve2: }}}}\n"
 
 
 def seed_store():
@@ -93,6 +97,9 @@ class World:
         held = {node: {"root": OLD} for node in NODES}
         (tmp_path / "passwords.json").write_text(json.dumps(held))
         self.cluster = FakeCluster(catalog_objects())
+        self.inventory = tmp_path / "hosts.yml"
+        self.inventory.write_text(INVENTORY_TEXT)
+        self.kinds = {KIND: PveRootPassword(self.inventory)}
 
     def password(self):
         return self.bao.data(LEAF)[KEY]
@@ -103,7 +110,7 @@ class World:
 
     def plan(self, *, store=None):
         return make(
-            KINDS,
+            self.kinds,
             LEAF,
             KIND,
             [KEY],
@@ -158,14 +165,66 @@ class TestTheSeed:
         assert copy.kind == f"copy:{LEAF}#{KEY}"
         assert [str(spec) for spec in copy.activate] == [f"k8s-rollout:{CONTROLLER}"]
 
-    def test_the_nodes_are_the_inventory_s_proxmox_group(self):
-        # Ansible ansible/inventories/prd/hosts.yml; pve3 is decommissioned.
-        assert NODES == ("pve", "pve1", "pve2")
-
     def test_an_arg_is_named(self):
         assert PveRootPassword().args_problems({"nodes": ["pve"]}) == [
             "nodes: pve-root-password takes no args"
         ]
+
+
+class TestTheNodes:
+    def named(self, world):
+        """The nodes the plan sets the password on, and what it tells the operator of them."""
+        plan = world.plan()
+        nodes = [s.host for s in plan.steps if isinstance(s, SshSetPassword)]
+        (show,) = [s for s in plan.steps if isinstance(s, OperatorShow)]
+        told = show.instruction.removeprefix("The new root@pam password of the PVE nodes ")
+        told = told.partition(":")[0]
+        assert f" on the PVE nodes {told} over SSH " in plan.description
+        return nodes, told
+
+    def test_the_nodes_are_the_inventory_s_proxmox_group(self, tmp_path):
+        world = World(tmp_path)
+        assert self.named(world) == (list(NODES), "pve, pve1 and pve2")
+        world.inventory.write_text(
+            "all: {children: {proxmox: {hosts: {pve9: , pve: }, children: {new: }}, "
+            "new: {hosts: {pve10: }}, other: {hosts: {srvk8s1: }}}}\n"
+        )
+        assert self.named(world) == (["pve", "pve10", "pve9"], "pve, pve10 and pve9")
+        world.inventory.write_text("all: {children: {proxmox: {hosts: {pve1: }}}}\n")
+        assert self.named(world) == (["pve1"], "pve1")
+
+    def test_a_node_added_takes_the_password_of_the_next_rotation(self, tmp_path):
+        world = World(tmp_path)
+        assert world.executor({}).run() is Outcome.DONE
+        first = world.password()
+        world.inventory.write_text(INVENTORY_TEXT.replace("pve2: ", "pve2: , pve3: "))
+        held = passwords(tmp_path) | {"pve3": {"root": "SECRET-installed-with"}}
+        (tmp_path / "passwords.json").write_text(json.dumps(held))
+        assert world.executor({}).run() is Outcome.DONE
+        new = world.password()
+        assert new != first and world.nodes() == dict.fromkeys((*NODES, "pve3"), new)
+
+    def test_the_registered_kind_reads_the_default_inventory(self):
+        assert KINDS[KIND].nodes() == NODES
+        assert KINDS[KIND].inventory is None
+
+    @pytest.mark.parametrize(
+        ("text", "why"),
+        [
+            (None, "cannot be read: No such file or directory"),
+            ("all: {children: {k8s: }}\n", "has no group proxmox"),
+            ("all: {children: {proxmox: {hosts: }}}\n", "has no host in proxmox"),
+        ],
+    )
+    def test_an_inventory_that_does_not_name_them_gives_no_plan(self, tmp_path, text, why):
+        world = World(tmp_path)
+        world.inventory.unlink()
+        if text is not None:
+            world.inventory.write_text(text)
+        with pytest.raises(PlanError) as e:
+            world.plan()
+        assert str(e.value) == f"{LEAF}: the Ansible inventory {world.inventory} {why}"
+        assert calls(tmp_path) == [] and world.password() == OLD
 
 
 class TestThePlan:
@@ -207,7 +266,8 @@ class TestThePlan:
     def test_secret_rotator_plan_builds_it_for_the_leaf(self, tmp_path):
         world = World(tmp_path)
         cluster = Cluster(world.cluster.kube())
-        (planned,), unplanned = of_leaf(LEAF, world.store, audit(world.store), KINDS, cluster)
+        store = world.store
+        (planned,), unplanned = of_leaf(LEAF, store, audit(store), world.kinds, cluster)
         assert (planned.kind, planned.keys, planned.error, unplanned) == (KIND, (KEY,), "", {})
         assert ids(planned.plan) == ids(world.plan())
 

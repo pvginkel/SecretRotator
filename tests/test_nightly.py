@@ -648,6 +648,23 @@ class TestAVmLeftUp:
         assert left_up_of(night.bao)[DEV_VM].since == NOW
         assert self.item(night) == [f"- {self.ITEM}{self.REFUSED}"]
 
+    def test_without_the_inventory_that_names_the_nodes_it_and_the_plans_on_it_go_on_the_card(
+        self, tmp_path
+    ):
+        step = Tool("on-vm", Journal())
+        step.vms = (DEV_VM,)
+        night = self.left_up(bao=world(due=(LEAF,)), kinds={"random": RandomLike(step)})
+        put_left_up(night.bao, DEV_VM, why=self.REFUSED)
+        night.pve.inventory = tmp_path / "hosts.yml"
+        why = (
+            f"the Ansible inventory {night.pve.inventory} cannot be read: No such file or directory"
+        )
+        assert night() == 0
+        assert f"    cannot be built: {why}" in night.lines
+        assert f"`{LEAF}`: its random plan of token: {why}" in night.card()["description"]
+        assert self.item(night) == [f"- {self.ITEM}no PVE node to ask for {DEV_VM}: {why}"]
+        assert list(left_up_of(night.bao)) == [DEV_VM] and self.cluster.calls == []
+
     def test_one_somebody_else_started_again_is_left_running_and_off_the_card(self):
         night = self.left_up()
         self.vm.since = NOW + DAY / 2

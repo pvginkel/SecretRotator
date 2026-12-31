@@ -13,13 +13,15 @@ nothing; a dry run starts nothing. A VM that could not be shut down has a record
 whatever the outcome, by which the next plan with a step on it shuts it down, unless it is down or
 somebody else has started it again; a VM PVE lists without its name, as one on an offline node, is
 not absent; an undo that skips what does not answer runs without a VM that does not come up, staged
-as absent."""
+as absent. The PVE nodes are those the Ansible inventory names at each lookup: a plan with a step on
+such a VM is refused when it names none, and a lookup that finds that later fails as with no node
+answering."""
 
 import dataclasses
 import datetime
 
 import pytest
-from fake_pve import REPORTS, FakePve, FakeVm, no_command
+from fake_pve import PVE_NODES, REPORTS, FakePve, FakeVm, no_command
 from fixtures import compliant_store
 from plans import (
     LEAF,
@@ -46,7 +48,7 @@ from secret_rotator.contract import STATE_LEAF
 from secret_rotator.executor import Abandon, Executor, Outcome
 from secret_rotator.model import Action, Finished, Progress, Skipped, StepFailed
 from secret_rotator.openbao import OpenBaoError
-from secret_rotator.plan import StepFactory, build, target
+from secret_rotator.plan import PlanError, StepFactory, build, target
 from secret_rotator.sshsteps import Ssh
 from secret_rotator.staging import NOT_LANDED, staging_leaf
 from secret_rotator.state import LeafState, LeftUp
@@ -54,7 +56,6 @@ from secret_rotator.vmsteps import (
     ABSENT,
     DEV_VM,
     PVE_BOUND,
-    PVE_NODES,
     RESOURCES,
     Pve,
     VmStart,
@@ -244,11 +245,87 @@ class TestThePlan:
 
     def test_the_pve_cluster_is_reached_as_ansible_on_its_nodes_with_room_for_a_shutdown(self):
         pve = Pve()
-        assert pve.nodes == PVE_NODES == ("pve", "pve1", "pve2")
+        assert pve.nodes() == PVE_NODES == ("pve", "pve1", "pve2")
         assert pve.ssh.bound == PVE_BOUND > 300
         argv = pve.ssh.argv("pve", RESOURCES)
         assert argv[-12:] == ["-l", "ansible", "pve", *RESOURCES]
         assert isinstance(StepFactory(None).pve, Pve)
+
+
+GONE = "the Ansible inventory {} cannot be read: No such file or directory"
+
+
+class TestTheInventorysNodes:
+    def asked(self, world):
+        """The nodes a lookup of the VM asks for the list while none of them answers."""
+        world.fake.down = {"pve", "pve1", "pve2", "pve3"}
+        before = len(world.fake.calls)
+        with pytest.raises(StepFailed, match="^no PVE node lists the cluster's VMs: "):
+            world.pve.find(DEV_VM)
+        return [node for node, _ in world.fake.calls[before:]]
+
+    def test_a_node_added_or_taken_out_is_so_in_the_next_lookup(self, tmp_path):
+        world = World()
+        hosts = tmp_path / "hosts.yml"
+        world.pve.inventory = hosts
+        hosts.write_text("all: {children: {proxmox: {hosts: {pve: , pve1: }}}}\n")
+        assert self.asked(world) == ["pve", "pve1"]
+        hosts.write_text("all: {children: {proxmox: {hosts: {pve1: , pve3: }}}}\n")
+        assert self.asked(world) == ["pve1", "pve3"]
+
+    @pytest.mark.parametrize(
+        ("text", "why"),
+        [
+            (None, "cannot be read: No such file or directory"),
+            ("all: {children: {k8s: }}\n", "has no group proxmox"),
+            ("all: {children: {proxmox: }}\n", "has no host in proxmox"),
+        ],
+    )
+    def test_a_plan_with_a_step_on_a_vm_is_refused_without_them_and_one_with_none_is_not(
+        self, tmp_path, text, why
+    ):
+        world = World()
+        world.pve.inventory = tmp_path / "hosts.yml"
+        if text is not None:
+            world.pve.inventory.write_text(text)
+        with pytest.raises(PlanError) as e:
+            world.plan(world.on("a"))
+        assert str(e.value) == f"{LEAF}: the Ansible inventory {world.pve.inventory} {why}"
+        assert world.executor(world.plan(Tool("t", world.journal))).run() is Outcome.DONE
+        assert world.fake.calls == []
+
+    def test_a_start_that_meets_it_fails_before_anything_changes(self, tmp_path):
+        world = World()
+        plan = world.plan(world.on("a"))
+        world.pve.inventory = tmp_path / "hosts.yml"
+        executor = world.executor(plan)
+        assert executor.run() is Outcome.FAILED
+        assert world.recorder.failures()[0].error == (
+            f"no PVE node to ask for {DEV_VM}: {GONE.format(world.pve.inventory)}"
+        )
+        assert world.journal == [] and world.fake.calls == []
+        assert executor.abort() is Outcome.CANCELLED
+
+    @pytest.mark.parametrize("meets", ["no inventory", "no node"])
+    def test_a_rollback_that_meets_it_stops_there_and_goes_on_once_it_is_back(
+        self, tmp_path, meets
+    ):
+        world = World()
+        plan = world.plan(world.on("a"), Tool("b", world.journal, fail=1))
+        executor = world.executor(plan)
+        assert executor.run() is Outcome.FAILED and world.vm.status == "stopped"
+        if meets == "no inventory":
+            world.pve.inventory = tmp_path / "hosts.yml"
+        else:
+            world.fake.down = set(PVE_NODES)
+        assert executor.abort() is Outcome.ROLLBACK_FAILED
+        assert executor.failure.step.id == "a"
+        assert executor.failure.error.startswith("no PVE node ")
+        assert ("undo", "a") not in world.journal and flight_of(world.bao, LEAF) is not None
+        world.pve.inventory = None
+        world.fake.down = set()
+        assert executor.run() is Outcome.ROLLED_BACK
+        assert ("undo", "a") in world.journal and world.vm.status == "stopped"
 
 
 class TestARun:
@@ -973,6 +1050,18 @@ class TestWhatGoesWrongWithAShutdown:
         (line,) = executor.settled
         assert line.startswith(f"{DEV_VM} is not shut down: no PVE node lists the cluster's VMs: ")
         assert line.endswith(left_up_of(world.bao)[DEV_VM].why)
+
+    @pytest.mark.parametrize("rolls_back", [False, True])
+    def test_the_inventory_that_names_the_nodes_cannot_be_read(self, tmp_path, rolls_back):
+        world = World()
+        gone = tmp_path / "hosts.yml"
+        executor = self.ends(
+            world, rolls_back, before_the_end=lambda: setattr(world.pve, "inventory", gone)
+        )
+        why = f"no PVE node to ask for {DEV_VM}: {GONE.format(gone)}"
+        assert executor.settled == [f"{DEV_VM} is not shut down: {why}"]
+        assert left_up_of(world.bao) == {DEV_VM: LeftUp(NOW, why)}
+        assert world.vm.status == "running"
 
     @pytest.mark.parametrize("rolls_back", [False, True])
     def test_the_login_key_cannot_be_read(self, rolls_back):

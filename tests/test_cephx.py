@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 from fake_ceph import CAPS, FSID, MADE, FakeCeph, aes, session
 from fake_cluster import FakeCluster, externalsecret, snapshot, token_in, token_secret
-from fake_pve import FakePve, FakeVm
+from fake_pve import PVE_NODES, FakePve, FakeVm
 from fake_telegram import CHAT, FakeTelegram
 from fake_telegram import TOKEN as BOT
 from fake_youtrack import TAG, FakeYouTrack
@@ -52,7 +52,7 @@ from secret_rotator.model import Action, Finished, StepFailed, value_name
 from secret_rotator.plan import PlanError, make
 from secret_rotator.switches import Switches
 from secret_rotator.telegram import Telegram
-from secret_rotator.vmsteps import DEV_VM, PVE_NODES, Pve
+from secret_rotator.vmsteps import DEV_VM, Pve
 from secret_rotator.youtrack import YouTrack
 
 SEED = ann.load_seed(ann.DEFAULT_SEED)
@@ -307,6 +307,18 @@ class TestThePlans:
             assert ids(world.plan(cluster=Cluster.of_snapshot(path))) == ids(world.plan())
             assert world.pve_cluster.calls == [] and world.ceph.commands == []
             assert world.dev.requests == []
+
+    @pytest.mark.parametrize("leaf", [PRD_LEAF, DEV_LEAF])
+    def test_without_the_pve_nodes_the_inventory_names_it_has_no_plan(self, tmp_path, leaf):
+        world = World(leaf)
+        world.pve.inventory = tmp_path / "hosts.yml"
+        with pytest.raises(PlanError) as e:
+            world.plan()
+        assert str(e.value) == (
+            f"{leaf}: the Ansible inventory {world.pve.inventory} cannot be read: No such file or "
+            f"directory"
+        )
+        assert world.pve_cluster.calls == []
 
     def test_a_plan_of_one_of_the_two_keys_is_refused(self):
         world = World()

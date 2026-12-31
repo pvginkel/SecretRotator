@@ -1,0 +1,17 @@
+# The Ansible inventory every test's rotator reads unless the test writes one of its own
+# (conftest.py): the groups the rotator goes by, in the shape of Ansible's inventories/prd/hosts.yml.
+all:
+  children:
+    proxmox:
+      hosts:
+        pve:
+        pve1:
+        pve2:
+    ansible_key:
+      children:
+        ansible_key_always_up:
+          children:
+            proxmox:
+        ansible_key_may_be_off:
+          hosts:
+            srvk8sdev:

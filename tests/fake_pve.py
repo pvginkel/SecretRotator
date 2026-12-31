@@ -20,6 +20,7 @@ from secret_rotator.ansiblesteps import Ran
 from secret_rotator.vmsteps import PVE_BOUND, RESOURCES
 
 NOW = datetime.datetime(2026, 10, 5, 4, 30, tzinfo=datetime.UTC)  # plans.NOW
+PVE_NODES = ("pve", "pve1", "pve2")  # as inventory.yml names them
 REPORTS = 10  # $updatetime of /usr/share/perl5/PVE/Service/pvestatd.pm on pve, read 2026-12-31
 
 
