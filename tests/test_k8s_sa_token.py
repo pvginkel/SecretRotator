@@ -8,8 +8,8 @@ reader holding tokens the clusters take and the old ones ended, prd reached with
 running client and dev with the dev write token the catalog holds (ruling D1), the rotator's own
 run calling prd with the new token from its delete on; the failures that stop it before a mint;
 its rollbacks; the nightly run, which starts srvk8sdev for a plan on dev while it is off and shuts
-it down after, skips the plan when dev does not come up and fails one dev refuses; how each cluster
-is reached; and the tokens a key holds."""
+it down after, skips the plan when dev does not come up and fails one dev refuses; which steps are
+on dev; and the tokens a key holds."""
 
 import base64
 import dataclasses
@@ -17,16 +17,10 @@ import datetime
 import itertools
 import json
 import re
-import ssl
-import urllib.error
 from pathlib import Path
 
 import pytest
 import yaml
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import NameOID
 from fake_cluster import (
     ADDR,
     ROTATOR,
@@ -54,9 +48,10 @@ from secret_rotator import annotate as ann
 from secret_rotator import nightly
 from secret_rotator.audit import audit
 from secret_rotator.cluster import Cluster, Workload
+from secret_rotator.devcluster import DEV_WRITE, Dev
 from secret_rotator.executor import AbortRefused, Executor, Outcome
 from secret_rotator.kinds.k8s_sa_token import K8sSaToken
-from secret_rotator.kinds.k8s_sa_token.reach import DEV_WRITE, Dev, Prd, connect
+from secret_rotator.kinds.k8s_sa_token.reach import Prd
 from secret_rotator.kinds.k8s_sa_token.steps import (
     REVIEWS,
     Delete,
@@ -67,7 +62,6 @@ from secret_rotator.kinds.k8s_sa_token.steps import (
 )
 from secret_rotator.kinds.k8s_sa_token.tokens import (
     SUFFIX,
-    access,
     claims,
     replaced,
     successor,
@@ -257,7 +251,7 @@ class World:
         self.dev.off = True
 
     def connect(self, token, server, ca):
-        """dev's client, as reach.connect makes one."""
+        """dev's client, as devcluster.connect makes one."""
         self.cas.add(ca)
         return Kube(token, server, opener=self.dev, sleep=self.dev.sleep, clock=self.dev.clock)
 
@@ -992,34 +986,6 @@ class TestTheSteps:
 
 
 class TestTheReach:
-    def test_dev_is_reached_at_the_server_and_ca_of_the_catalog_s_dev_write_kubeconfig(self):
-        world = World()
-        kube = Dev(world.connect).kube(client(world.bao))
-        assert (kube.addr, kube.token) == (DEV_ADDR, world.dev_rw)
-        assert world.cas == {pem("dev")}
-        broken = World({DEV_WRITE_KEY: kubeconfig({"prd": world.rw})})
-        with pytest.raises(
-            StepFailed, match=f"^{DEV_WHAT} holds a kubeconfig without cluster dev$"
-        ):
-            Dev(broken.connect).kube(client(broken.bao))
-
-    def test_dev_off_does_not_answer_and_dev_up_answers_even_when_it_refuses(self):
-        world = World()
-        dev, bao = Dev(world.connect), client(world.bao)
-        assert dev.unanswered(bao) is None
-        del world.dev.objects["secrets", NS, RW_SECRET]
-        assert dev.unanswered(bao) is None
-        world.dev.broken["GET", "/version"] = urllib.error.URLError(
-            ssl.SSLCertVerificationError(1, "certificate verify failed")
-        )
-        assert dev.unanswered(bao) is None
-        world.dev.off = True
-        assert dev.unanswered(bao) == (
-            f"dev does not answer at {DEV_ADDR}: GET /version: transport error: [Errno 113] No "
-            f"route to host"
-        )
-        assert Prd(world.running).unanswered(bao) is None
-
     def test_every_step_on_dev_is_on_srvk8sdev_and_asks_whether_dev_answers_and_no_other(self):
         world = World()
         world.dev.off = True
@@ -1030,27 +996,8 @@ class TestTheReach:
         assert [s.id for s in plan.steps if s.unanswered(bao)] == on_dev
         assert [s.id for s in plan.steps if s.vms == (DEV_VM,)] == on_dev
         assert [s.id for s in plan.steps[0].steps] == on_dev
+        assert Prd(world.running).unanswered(bao) is None
         assert len(world.cluster.requests) == built
-
-    def test_dev_s_client_trusts_the_ca_its_kubeconfig_names_and_no_other(self):
-        key = ec.generate_private_key(ec.SECP256R1())
-        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "microk8s dev")])
-        certificate = (
-            x509.CertificateBuilder()
-            .subject_name(name)
-            .issuer_name(name)
-            .public_key(key.public_key())
-            .serial_number(1)
-            .not_valid_before(datetime.datetime(2026, 1, 1))
-            .not_valid_after(datetime.datetime(2036, 1, 1))
-            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-            .sign(key, hashes.SHA256())
-        )
-        ca = certificate.public_bytes(serialization.Encoding.PEM).decode()
-        kube = connect("SECRET-dev-write", DEV_ADDR, ca)
-        assert (kube.addr, kube.token) == (DEV_ADDR, "SECRET-dev-write")
-        trusted = kube.open.keywords["context"].get_ca_certs()
-        assert [c["subject"] for c in trusted] == [((("commonName", "microk8s dev"),),)]
 
 
 class TestTheTokens:
@@ -1138,32 +1085,6 @@ class TestTheTokens:
         assert tokens_of(value, PRD_ONLY, "it") == {"prd": "x.y.z"}
         with pytest.raises(StepFailed, match="^it does not hold its token on prd verbatim"):
             replaced(value, PRD_ONLY, "prd", "n.e.w", "it")
-
-    def test_a_kubeconfig_names_a_cluster_s_apiserver_its_ca_and_its_token(self):
-        value = kubeconfig({"dev": "d.e.v", "prd": "p.r.d"}, account="ro")
-        assert access(value, "dev", "it") == (DEV_ADDR, pem("dev"), "d.e.v")
-
-    @pytest.mark.parametrize(
-        ("value", "error"),
-        [
-            ("a.b.c", "it holds a bare token, not a kubeconfig naming dev's apiserver"),
-            (kubeconfig({"prd": "x.y.z"}), "it holds a kubeconfig without cluster dev"),
-            (
-                kubeconfig({"dev": "x.y.z"}).replace(DEV_ADDR, "http://10.1.3.3:16443"),
-                "it's cluster dev names no https server",
-            ),
-            (
-                kubeconfig({"dev": "x.y.z"}).replace(
-                    base64.b64encode(pem("dev").encode()).decode(), "bm90IGEgY2VydGlmaWNhdGU="
-                ),
-                "it's cluster dev has no certificate-authority-data",
-            ),
-        ],
-        ids=["bare", "no-dev", "http", "no-ca"],
-    )
-    def test_a_kubeconfig_that_does_not_name_dev_s_apiserver_and_ca_is_refused(self, value, error):
-        with pytest.raises(StepFailed, match=f"^{re.escape(error)}$"):
-            access(value, "dev", "it")
 
     def test_a_token_secret_s_token_names_its_secret_and_a_bounded_one_none(self):
         assert claims(legacy_token(NS, RW, RW_SECRET), "it") == (NS, RW, RW_SECRET)

@@ -157,7 +157,7 @@ class World:
         self.ceph.up = False
 
     def connect(self, token, server, ca):
-        """dev's client, as reach.connect makes one."""
+        """dev's client, as devcluster.connect makes one."""
         return Kube(token, server, opener=self.dev, sleep=self.dev.sleep, clock=self.dev.clock)
 
     def held(self):

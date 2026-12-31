@@ -7,9 +7,9 @@ being one."""
 from pathlib import Path
 
 from secret_rotator.cluster import Cluster, Ref
+from secret_rotator.devcluster import Dev
 from secret_rotator.k8ssteps import EsoSync
 from secret_rotator.kinds.cephx.ceph import Ceph, keyring, new_key, where
-from secret_rotator.kinds.k8s_sa_token.reach import Dev
 from secret_rotator.model import Context, Step, StepFailed, not_landed, value_name
 from secret_rotator.openbao import OpenBao
 
@@ -142,8 +142,8 @@ class Prove(CephStep):
 
 class DevSync(Step):
     """An eso.sync of an ExternalSecret on dev, through the dev write token the KubeCoder catalog
-    holds (k8s-sa-token's Dev reach), on srvk8sdev (Step.vms). A rollback re-runs it, as any
-    eso.sync, once the leaf is put back."""
+    holds (devcluster), on srvk8sdev (Step.vms). A rollback re-runs it, as any eso.sync, once the
+    leaf is put back."""
 
     type = EsoSync.type
     mutates = True

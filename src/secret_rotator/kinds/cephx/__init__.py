@@ -12,9 +12,9 @@ it is off, and shuts it down again after (vmsteps)."""
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from secret_rotator.devcluster import Dev, connect
 from secret_rotator.kinds.cephx.ceph import DEV, HOST_VARS, PRD, Ceph, Site
 from secret_rotator.kinds.cephx.steps import KEY, USER, DevSync, Mint, Prove
-from secret_rotator.kinds.k8s_sa_token.reach import Dev, connect
 from secret_rotator.kube import Kube
 from secret_rotator.model import Step
 from secret_rotator.plan import PlanContext, PlanError, Target, tool_part

@@ -1,9 +1,10 @@
 """The k8s-sa-token kind's own steps (design §4.2: custom steps are the plugin's): k8s.sa_token,
 k8s.sa_token.prove and k8s.sa_token.delete, one each per cluster a key's tokens are on, each step id
-suffixed with its cluster, reached as reach.py says. The rotator's own token is a key of the kind:
-the delete switches the client it calls prd with to the new token before it deletes the old one,
-so the rest of the run calls prd with the new token, and the mint's undo switches it back before
-it deletes the new one. No detail or error they report carries a token."""
+suffixed with its cluster, prd reached as reach.py says and dev as the core's devcluster does. The
+rotator's own token is a key of the kind: the delete switches the client it calls prd with to the
+new token before it deletes the old one, so the rest of the run calls prd with the new token, and
+the mint's undo switches it back before it deletes the new one. No detail or error they report
+carries a token."""
 
 import base64
 import dataclasses
@@ -11,7 +12,7 @@ import json
 from dataclasses import dataclass
 from typing import Protocol
 
-from secret_rotator.kinds.k8s_sa_token.reach import held
+from secret_rotator.devcluster import held
 from secret_rotator.kinds.k8s_sa_token.tokens import claims, replaced, successor, tokens_of
 from secret_rotator.kube import Kube, KubeError
 from secret_rotator.model import Context, Step, StepFailed, not_landed, value_name, wait
@@ -25,7 +26,7 @@ TOKEN_BOUND, TOKEN_POLL = 60, 1  # seconds: the token controller fills a new Sec
 
 class Reach(Protocol):
     """A cluster, by its name, the VM that may be off it runs in (Step.vms), and the client a step
-    calls it with (reach.py)."""
+    calls it with (reach.Prd, devcluster.Dev)."""
 
     name: str
     vm: str | None

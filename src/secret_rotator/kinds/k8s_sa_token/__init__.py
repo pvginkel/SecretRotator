@@ -12,7 +12,8 @@ new token before that delete."""
 
 from collections.abc import Callable, Mapping
 
-from secret_rotator.kinds.k8s_sa_token.reach import CLUSTERS, DEV, Dev, Prd, connect
+from secret_rotator.devcluster import DEV, Dev, connect
+from secret_rotator.kinds.k8s_sa_token.reach import CLUSTERS, Prd
 from secret_rotator.kinds.k8s_sa_token.steps import Delete, Mint, Prove
 from secret_rotator.kube import Kube
 from secret_rotator.model import Step

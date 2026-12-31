@@ -1,11 +1,14 @@
-"""The kinds as plugins (design §6): found through their entry points, random, manual and external
-with their args, ask and description, manual and external one plan per key, external's
-confirmation and stamp, the operator steps, a marker leaf's credential never asked for, and the
-activation the primary's plan composes for its leaf and its copies' leaves (design §4.3)."""
+"""The kinds as plugins (design §6): found through their entry points, no kind's package imported by
+the core or by another kind's; random, manual and external with their args, ask and description,
+manual and external one plan per key, external's confirmation and stamp, the operator steps, a
+marker leaf's credential never asked for, and the activation the primary's plan composes for its
+leaf and its copies' leaves (design §4.3)."""
 
+import ast
 import datetime
 import re
 from importlib.metadata import EntryPoint
+from pathlib import Path
 
 import pytest
 from fixtures import annotated, compliant_store, edit, fields_of, set_activate
@@ -65,9 +68,23 @@ from secret_rotator.opsteps import (
 from secret_rotator.plan import PlanError, make, of_leaf
 
 KINDS = registry.load()
+CORE = Path(registry.__file__).parent
+PACKAGES = CORE / "kinds"
 TRELLO = "eso/prd/trello/prd/trello"  # manual api-key and token (never), random bearer-token
 WIFI = "shared/wifi"  # manual password, never, activate none
 SEAL = "rotator/bootstrap/seal-key"  # a marker leaf, external
+
+
+def kinds_imported(path):
+    """The names of the kinds' packages the module at the path imports."""
+    imported = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            imported |= {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            imported |= {f"{node.module}.{alias.name}" for alias in node.names}
+    prefix = f"{registry.GROUP}."
+    return {name.removeprefix(prefix).split(".")[0] for name in imported if name.startswith(prefix)}
 
 
 def store_of(**activate):
@@ -178,6 +195,18 @@ class TestTheRegistry:
         eps = [EntryPoint(name, value, registry.GROUP) for name, value in found]
         with pytest.raises(registry.RegistryError, match=problem):
             registry.load(eps)
+
+    def test_no_core_module_imports_a_kind(self):
+        core = [p for p in CORE.rglob("*.py") if not p.is_relative_to(PACKAGES)]
+        assert CORE / "registry.py" in core
+        assert {p.name: found for p in core if (found := kinds_imported(p))} == {}
+
+    def test_no_kind_imports_another_kind_s_package(self):
+        packages = {p.parent.name: p.parent for p in PACKAGES.glob("*/__init__.py")}
+        assert len(packages) == len(KINDS)
+        for name, package in packages.items():
+            found = set().union(*(kinds_imported(p) for p in package.rglob("*.py")))
+            assert found <= {name}, name
 
     def test_a_kind_without_a_plugin_has_no_plan(self):
         store = compliant_store()
