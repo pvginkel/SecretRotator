@@ -1,8 +1,8 @@
 """The nightly run, `secret-rotator run` without a path (design §8), against doubles of OpenBao,
 the cluster, YouTrack and Telegram: the lock, the dry run, the due set oldest first under the cap
 and kinds_enabled, admission and the manual warnings, the health gate, a failed plan rolled back by
-the run and the backoff after three nights, a VM a rotation left up tried again after the plans, and
-the standing card."""
+the run and the backoff after three nights, two plans of one night on a VM that is off, a VM a
+rotation left up tried again after the plans, and the standing card."""
 
 import datetime
 import functools
@@ -13,7 +13,7 @@ import pytest
 from fake_cluster import ROTATOR, FakeCluster, token_in, token_secret
 from fake_hub import HUB, FakeHub
 from fake_openbao import ROLE_ID, SECRET_ID, TOKEN
-from fake_pve import FakePve, FakeVm
+from fake_pve import FakePve, FakeVm, no_command
 from fake_telegram import CHAT, FakeTelegram
 from fake_telegram import TOKEN as BOT
 from fake_youtrack import TAG, FakeYouTrack
@@ -35,6 +35,7 @@ from plans import (
     state_of,
 )
 from test_kinds import KINDS
+from test_vmsteps import Clock
 
 from secret_rotator import card, nightly
 from secret_rotator.ansiblekey import AnsibleKey
@@ -513,6 +514,35 @@ class TestFailure:
             "jenkins-credential:app-token: rotation_token names the credential too, and it takes "
             "one value"
         ) in night.card()["description"]
+
+
+class TestTwoPlansOnAVmThatIsOff:
+    BOOT = 120  # seconds
+
+    def test_the_second_starts_it_again_seconds_after_the_first_shut_it_down(self):
+        step = Tool("on-vm", Journal())
+        step.vms = (DEV_VM,)
+        clock = Clock()
+
+        def started():
+            clock.later(self.BOOT, lambda: setattr(vm, "agent", no_command))
+
+        def stopped():
+            vm.agent = None
+
+        vm = FakeVm(DEV_VM, 919, "pve", started=started, stopped=stopped, agent=None)
+        cluster = FakePve([vm], clock=clock.clock)
+        night = Night(world(due=(LEAF, TRELLO)), kinds={"random": RandomLike(step)})
+        night.pve = Pve(cluster, sleep=clock.sleep, clock=clock.clock)
+        assert night() == 0
+        assert step.journal == [("run", "on-vm")] * 2
+        assert cluster.commands() == [("pve", "start"), ("pve", "shutdown")] * 2
+        assert clock.now == 2 * self.BOOT and vm.status == "stopped"
+        assert night.lines.count(f"    {DEV_VM} shut down on pve") == 2
+        today = TODAY.isoformat()
+        assert state_of(night.bao, LEAF).stamps == {"token": today}
+        assert state_of(night.bao, TRELLO).stamps == {"bearer-token": today}
+        assert left_up_of(night.bao) == {} and night.youtrack.writes() == []
 
 
 class TestAVmLeftUp:

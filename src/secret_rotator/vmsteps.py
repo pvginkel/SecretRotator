@@ -5,18 +5,20 @@ undo runs, and it shuts the VM down again once the plan's run or abort ends if t
 A VM it cannot shut down stays the rotator's: its record stands in the run state (state.LeftUp)
 until it is down, and every plan with a step on it and every nightly run tries again (shut_down).
 A VM is reached through the PVE cluster, never over SSH to itself, whose host certificate lapses
-while it is off: SSH as ansible to a PVE node, `sudo -n pvesh` there to find which node runs the VM,
-whether it runs and since when, and `sudo -n qm` on that node to start it, to ping its guest agent
-and to shut it down. The node is looked up at each use: a VM moves between nodes. A VM the cluster
-does not list is absent, as a scratch VM is while the scratch stack does not exist, unless the list
-holds a VM without its name, as PVE lists those of a node that is offline: it then shows no VM
-absent."""
+while it is off: SSH as ansible to a PVE node, `sudo -n pvesh` there to find which node the VM is
+on, and `sudo -n qm` on that node to ask whether it runs and since when, to start it, to ping its
+guest agent and to shut it down. The node is looked up at each use: a VM moves between nodes. A
+start and a shutdown go by the node's own answer, since the cluster's list has the state the node
+last reported, up to ten seconds ago. A VM the cluster does not list is absent, as a scratch VM is
+while the scratch stack does not exist, unless the list holds a VM without its name, as PVE lists
+those of a node that is offline: it then shows no VM absent."""
 
 import datetime
 import json
+import re
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from secret_rotator.ansiblesteps import Ran
 from secret_rotator.model import Context, NoAnswer, Step, StepFailed, failure, wait
@@ -46,8 +48,8 @@ BOOT_BOUND, BOOT_POLL = 900, 10  # seconds: a boot of microk8s and microceph
 RUNNING, STOPPED = "running", "stopped"
 # Where a VM runs (location_name) that the cluster does not list, or that an undo leaves out.
 ABSENT = "absent"
-# PVE lists a VM's uptime as its node last reported it, some seconds ago: a VM reads as started that
-# much later than it was.
+# A VM's uptime is read on its node and dated here once the answer has come: a VM reads as started
+# that much later than it was.
 UPTIME_LAG = datetime.timedelta(seconds=60)
 
 
@@ -67,7 +69,8 @@ def location_name(guest: str) -> str:
 
 @dataclass(frozen=True)
 class Guest:
-    """A VM as the PVE cluster lists it."""
+    """A VM of the PVE cluster. The cluster's list (Pve.find) has its status and uptime as its node
+    last reported them, up to ten seconds ago; the node itself (Pve.live) has them as they are."""
 
     name: str
     node: str  # the PVE node it is on
@@ -76,7 +79,7 @@ class Guest:
     uptime: int  # seconds since it was started; 0 for one that does not run
 
     def started_since(self, when: datetime.datetime, now: datetime.datetime) -> bool:
-        """Whether it was started after when, going by its uptime, listed now."""
+        """Whether it was started after when, going by its uptime, read now."""
         return now - datetime.timedelta(seconds=self.uptime) > when + UPTIME_LAG
 
 
@@ -138,6 +141,21 @@ class Pve:
             return Guest(name, vm["node"], int(vm["vmid"]), vm["status"], vm["uptime"])
         raise StepFailed(f"no PVE node lists the cluster's VMs: {'; '.join(failures)}")
 
+    def live(self, guest: Guest) -> Guest:
+        """The VM with its status and uptime as its node has them now. A node that does not answer,
+        or that says neither running nor stopped, as of a paused VM, fails it. --verbose has the
+        uptime, and as qmpstatus what the command prints as the status without it."""
+        command = ("qm", "status", str(guest.vmid), "--verbose")
+        output = self._call(guest, command)
+        fields = dict(re.findall(r"^(\w+): (.*)$", output, re.MULTILINE))
+        status = fields.get("qmpstatus", "nothing")
+        if status not in (RUNNING, STOPPED):
+            raise StepFailed(
+                f"{' '.join(command)} on {guest.node} says {status}, neither running nor stopped",
+                output,
+            )
+        return replace(guest, status=status, uptime=int(fields["uptime"]))
+
     def start(self, guest: Guest) -> None:
         self._call(guest, ("qm", "start", str(guest.vmid)))
 
@@ -154,12 +172,13 @@ class Pve:
             return f"its guest agent does not answer: {e.error}"
         return None
 
-    def _call(self, guest: Guest, command: tuple[str, ...]) -> None:
+    def _call(self, guest: Guest, command: tuple[str, ...]) -> str:
         ran = self.ssh.run(guest.node, ("sudo", "-n", *command), "")
         if ran.code != 0:
             raise StepFailed(
                 f"{' '.join(command)} on {guest.node} {said(ran, self.ssh.bound)}", ran.output
             )
+        return ran.output
 
 
 class VmStart(Step):
@@ -168,9 +187,9 @@ class VmStart(Step):
     within BOOT_BOUND: past it, NoAnswer. A VM that runs is left as it is, one an earlier plan left
     up the rotator's to shut down after this one; one that does not run is started, the start staged
     first (started_name), so whichever run of the plan ends it shuts the VM down again (executor);
-    one the cluster does not list is nothing to do. PVE refusing the
-    start fails it. It mutates nothing a rollback undoes: the shutdown is the executor's, whatever
-    the plan's outcome."""
+    one the cluster does not list is nothing to do. A node that does not say whether the VM runs, or
+    that refuses the start, fails it. It mutates nothing a rollback undoes: the shutdown is the
+    executor's, whatever the plan's outcome."""
 
     type = "vm.start"
     estimate = 180  # a boot of microk8s and microceph
@@ -192,6 +211,7 @@ class VmStart(Step):
             ctx.stage(location_name(self.guest), ABSENT)
             return f"{self.guest} does not exist: nothing to start"
         ctx.stage(location_name(self.guest), f"{found.node}/{found.vmid}")
+        found = self.pve.live(found)
         if found.status == RUNNING:
             left = ctx.left_up.get(self.guest)
             if ctx.staged(started_name(self.guest)) is not None:
@@ -278,6 +298,7 @@ def _down(pve: Pve, guest: str, left: LeftUp | None, clock: Callable[[], datetim
     found = pve.find(guest)
     if found is None:
         return f"{guest} does not exist"
+    found = pve.live(found)
     if found.status == STOPPED:
         return f"{guest} is stopped already"
     if left is not None and found.started_since(left.since, clock()):

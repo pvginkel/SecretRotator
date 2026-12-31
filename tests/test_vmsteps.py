@@ -1,23 +1,25 @@
 """The VM that may be off (vmsteps, slice 061 ruling D3, Ansible slice 060 ruling D2): a plan with
 a step on such VMs starts with a vm.start of each, which finds the VM's node through the PVE
-cluster, stages where it runs for the steps on it, starts it there if it is stopped, its start
-staged first, and waits until its guest agent and every step on it answer; a VM the cluster does
-not list is absent, nothing to start; the executor has each VM up for each step or undo on it, in a
-run, a resume, a Retry or a rollback, and shuts it down when the run or abort ends, whatever its
-outcome, if and only if the plan started it, also when an earlier process did; an unattended run
-keeps it up for the rollback that follows a failure; a VM that does not answer skips an unattended
-run and fails an attended one; PVE refusing the start fails the plan before anything changes; a
-shutdown fails nothing; a dry run starts nothing. A VM that could not be shut down has a record in
-the run state, whatever the outcome, by which the next plan with a step on it shuts it down, unless
-it is down or somebody else has started it again; a VM PVE lists without its name, as one on an
-offline node, is not absent; an undo that skips what does not answer runs without a VM that does not
-come up, staged as absent."""
+cluster, stages where it runs for the steps on it, starts it there if the node says it is stopped,
+its start staged first, and waits until its guest agent and every step on it answer; a VM the
+cluster does not list is absent, nothing to start; whether a VM runs and since when is asked of its
+node, never taken from the cluster's list, which lags; the executor
+has each VM up for each step or undo on it, in a run, a resume, a Retry or a rollback, and shuts it
+down when the run or abort ends, whatever its outcome, if and only if the plan started it, also when
+an earlier process did; an unattended run keeps it up for the rollback that follows a failure; a VM
+that does not answer skips an unattended run and fails an attended one; PVE refusing the start, or a
+node that does not say whether the VM runs, fails the plan before anything changes; a shutdown fails
+nothing; a dry run starts nothing. A VM that could not be shut down has a record in the run state,
+whatever the outcome, by which the next plan with a step on it shuts it down, unless it is down or
+somebody else has started it again; a VM PVE lists without its name, as one on an offline node, is
+not absent; an undo that skips what does not answer runs without a VM that does not come up, staged
+as absent."""
 
 import dataclasses
 import datetime
 
 import pytest
-from fake_pve import FakePve, FakeVm, no_command
+from fake_pve import REPORTS, FakePve, FakeVm, no_command
 from fixtures import compliant_store
 from plans import (
     LEAF,
@@ -38,6 +40,7 @@ from plans import (
     state_of,
 )
 
+from secret_rotator.ansiblesteps import Ran
 from secret_rotator.audit import audit
 from secret_rotator.contract import STATE_LEAF
 from secret_rotator.executor import Abandon, Executor, Outcome
@@ -60,6 +63,7 @@ from secret_rotator.vmsteps import (
 )
 
 STAGING = staging_leaf("random", LEAF)
+STATUS = ("sudo", "-n", "qm", "status", "919", "--verbose")
 SHUTDOWN = ("--timeout", "300", "--forceStop", "1")
 BOOT = 120  # seconds the fake VM takes to answer once started
 START = f"vm.start:{DEV_VM}"
@@ -147,7 +151,7 @@ class World:
     """The compliant store on the fake OpenBao and srvk8sdev on a node of the fake PVE cluster,
     stopped unless running; what runs in it answers BOOT seconds after a start, unless boots is
     False, and stops answering at a shutdown; its guest agent answers agent_lag seconds after a
-    start, never when None. Its starts see the staging leaf's record."""
+    start, never when None. The cluster's list lags. Its starts see the staging leaf's record."""
 
     def __init__(self, *, running=False, node="pve", boots=True, agent_lag=0):
         self.clock = Clock()
@@ -166,7 +170,7 @@ class World:
             agent=no_command if agent_lag == 0 else None,
         )
         self.now = NOW  # the date the rotator and the VMs' uptimes go by
-        self.fake = FakePve([self.vm], now=lambda: self.now)
+        self.fake = FakePve([self.vm], now=lambda: self.now, clock=self.clock.clock)
         self.pve = Pve(self.fake, sleep=self.clock.sleep, clock=self.clock.clock)
         self.journal = Journal()
 
@@ -254,8 +258,10 @@ class TestARun:
         assert executor.run() is Outcome.DONE
         assert [call for call in world.fake.calls if call[1][3:5] != ("guest", "cmd")] == [
             ("pve", RESOURCES),
+            ("pve1", STATUS),
             ("pve1", ("sudo", "-n", "qm", "start", "919")),
             ("pve", RESOURCES),
+            ("pve1", STATUS),
             ("pve1", ("sudo", "-n", "qm", "shutdown", "919", *SHUTDOWN)),
         ]
         assert set(world.fake.pings()) == {("pve1", "919")}
@@ -306,6 +312,97 @@ class TestARun:
             "; ".join(f"on {n} {unreachable.format(n)}" for n in PVE_NODES)
         )
         assert world.journal == []
+
+
+class TestAListThatLags:
+    def listed(self, world):
+        """The VM's status in the cluster's list."""
+        return world.pve.find(DEV_VM).status
+
+    def test_a_plan_right_after_one_that_shut_the_vm_down_starts_it_again(self):
+        world = World()
+        assert world.executor(world.plan(world.on("a"))).run() is Outcome.DONE
+        assert (world.vm.status, self.listed(world)) == ("stopped", "running")
+        executor = world.executor(world.plan(world.on("b")))
+        assert executor.run(unattended=True) is Outcome.DONE
+        assert world.commands() == [("pve", "start"), ("pve", "shutdown")] * 2
+        assert world.journal == [("run", "a"), ("run", "b")]
+        assert executor.settled == [f"{DEV_VM} shut down on pve"]
+
+    @pytest.mark.parametrize(
+        ("choice", "outcome"),
+        [(Abandon.ABORT, Outcome.CANCELLED), (Abandon.EXIT, Outcome.EXITED)],
+    )
+    def test_an_abort_or_exit_seconds_after_the_start_shuts_the_vm_down(self, choice, outcome):
+        world = World()
+        executor = world.executor(world.plan(world.on("a")))
+        started, listed = world.vm.started, []
+
+        def stopped_right_after():
+            started()
+            listed.append(self.listed(world))
+            executor.stop(choice)
+
+        world.vm.started = stopped_right_after
+        assert executor.run() is outcome and listed == ["stopped"]
+        assert world.commands() == [("pve", "start"), ("pve", "shutdown")]
+        assert world.vm.status == "stopped" and left_up_of(world.bao) == {}
+        assert executor.settled == [f"{DEV_VM} shut down on pve"]
+
+
+DOWN = "exited 255: ssh: connect to host pve1 port 22: No route to host"
+
+
+class TestANodeThatDoesNotSayWhetherTheVmRuns:
+    """The list still has the VM, on pve1."""
+
+    def silence(self, world, how):
+        if how == "node down":
+            world.fake.down = {"pve1"}
+        else:
+            world.vm.status = "paused"
+
+    WHY = pytest.mark.parametrize(
+        ("how", "why"),
+        [("node down", DOWN), ("paused", "says paused, neither running nor stopped")],
+    )
+
+    @WHY
+    @pytest.mark.parametrize("running", [False, True])
+    def test_the_start_fails_and_nothing_is_started(self, how, why, running):
+        world = World(running=running, node="pve1")
+        self.silence(world, how)
+        executor = world.executor(world.plan(world.on("a")))
+        assert executor.run(unattended=True) is Outcome.FAILED
+        (failed,) = world.recorder.failures()
+        assert failed.step.id == START
+        assert failed.error == f"qm status 919 --verbose on pve1 {why}"
+        assert world.commands() == [] and world.journal == []
+
+    @WHY
+    def test_the_shutdown_leaves_the_vm_up_and_its_record_standing(self, how, why):
+        world = World(node="pve1")
+        plan = world.plan(world.on("a"), Confirm("c"))
+        executor = world.executor(plan, Abandon.EXIT)
+        ask = world.recorder.ask
+
+        def silenced(step, request):
+            self.silence(world, how)
+            return ask(step, request)
+
+        world.recorder.ask = silenced
+        assert executor.run() is Outcome.EXITED
+        said = f"qm status 919 --verbose on pve1 {why}"
+        assert executor.settled == [f"{DEV_VM} is not shut down: {said}"]
+        assert left_up_of(world.bao) == {DEV_VM: LeftUp(NOW, said)}
+        assert world.commands() == [("pve1", "start")]
+
+    def test_a_node_that_prints_no_status_fails_it(self):
+        world = World(running=True)
+        run = world.fake.run
+        world.fake.run = lambda *args: Ran(0, "\n") if args[1] == STATUS else run(*args)
+        with pytest.raises(StepFailed, match=r"on pve says nothing, neither running nor stopped$"):
+            world.pve.live(world.pve.find(DEV_VM))
 
 
 class TestWhateverTheOutcome:
@@ -794,10 +891,24 @@ class TestAVmLeftUp:
         assert details[0] == f"{DEV_VM} runs on pve: left running"
         assert left_up_of(world.bao) == {}
 
-    @pytest.mark.parametrize(("lag", "ours"), [(50, True), (70, False)])
-    def test_an_uptime_pve_read_a_minute_ago_is_no_start_since(self, lag, ours):
+    def test_one_somebody_else_restarted_seconds_ago_is_left_running(self):
         world = self.left_up()
-        world.vm.since = NOW + datetime.timedelta(seconds=lag)
+        world.clock.sleep(REPORTS)
+        assert world.pve.find(DEV_VM).uptime == DAY.total_seconds()
+        world.vm.since = world.now - datetime.timedelta(seconds=5)
+        executor = world.executor(world.plan(world.on("a")))
+        assert executor.run() is Outcome.DONE
+        assert world.pve.find(DEV_VM).uptime == DAY.total_seconds()
+        assert world.commands() == [] and world.vm.status == "running"
+        assert executor.settled == [f"{DEV_VM} was started again by somebody else: left running"]
+        assert left_up_of(world.bao) == {}
+
+    @pytest.mark.parametrize(("after", "ours"), [(50, True), (70, False)])
+    def test_a_start_that_reads_as_up_to_a_minute_after_the_record_is_the_rotator_s(
+        self, after, ours
+    ):
+        world = self.left_up()
+        world.vm.since = NOW + datetime.timedelta(seconds=after)
         world.executor(world.plan(world.on("a"))).run()
         assert (world.vm.status == "stopped") is ours
         assert left_up_of(world.bao) == {}

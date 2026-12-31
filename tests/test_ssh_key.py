@@ -673,8 +673,8 @@ class TestARollbackPastAHostThatIsDown:
             ),
             (
                 lambda world: world.pve_cluster.down.add("pve"),
-                "qm start 919 on pve exited 255: ssh: connect to host pve port 22: No route to "
-                "host",
+                "qm status 919 --verbose on pve exited 255: ssh: connect to host pve port 22: No "
+                "route to host",
             ),
         ],
         ids=["no agent", "start refused", "node down"],

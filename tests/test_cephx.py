@@ -592,6 +592,14 @@ class TestDev:
         assert world.dev.now >= BOOT
         assert not any(k in t for t in world.texts() for k in world.secrets())
 
+    def test_against_a_list_that_lags_two_plans_in_a_row_start_it_and_rotate(self):
+        world = World(DEV_LEAF, off=True)
+        world.pve_cluster.clock = world.dev.clock
+        assert world.run() is Outcome.DONE and world.held()[0] == "k8s-b"
+        assert world.run(day=365) is Outcome.DONE and world.held()[0] == "k8s"
+        assert world.pve_cluster.commands() == [("pve", "start"), ("pve", "shutdown")] * 2
+        assert world.vm.status == "stopped" and world.dev.syncs == 8
+
     def test_srvk8sdev_is_reached_through_pve_never_over_ssh_to_itself(self):
         world = World(DEV_LEAF, off=True)
         assert world.run() is Outcome.DONE
