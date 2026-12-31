@@ -58,6 +58,8 @@ HAND_MADE = {
     CARD: (JEEVES, "Secret Rotator card", (YOUTRACK,)),
     ADMIN: (OPERATOR, "Secret Rotator", (HUB,)),
 }
+# The ids of the token FIELDNOTES holds, of CARD's, and of the first one Hub mints.
+HELD, CARD_S, MINTED = "46-1", "46-6", "46-9"
 SYNCED = {
     FIELDNOTES: ["fieldnotes-prd/fieldnotes-youtrack-token"],
     MCP: ["intercom-prd/intercom-mcp-tokens", "youtrack-mcp-prd/youtrack-mcp"],
@@ -377,9 +379,13 @@ class TestTheRuns:
         old = world.held(leaf)
         assert world.run(leaf) is Outcome.DONE
         new = world.held(leaf)
-        assert new != old and new == value_of(LOGINS[owner], f"{leaf}#{key}", "SECRET-minted-1")
-        (minted,) = [t for t in world.hub.tokens.values() if t["value"] == new]
-        assert (minted["user"], minted["scope"]) == (owner, list(scope))
+        assert new != old and new == value_of(LOGINS[owner], MINTED, "SECRET-minted-1")
+        minted = world.hub.tokens[MINTED]
+        assert (minted["user"], minted["name"], minted["scope"]) == (
+            owner,
+            f"{leaf}#{key}",
+            list(scope),
+        )
         assert world.hub.values() == world.initial - {old} | {new}
         for es in SYNCED.get(leaf, []):
             assert world.synced(es), es
@@ -402,6 +408,28 @@ class TestTheRuns:
             ]
         )
         assert first not in world.hub.values()
+
+    @pytest.mark.parametrize("held", [0, 1])
+    def test_of_two_tokens_of_one_name_it_revokes_the_one_whose_id_the_leaf_s_carries(self, held):
+        world = World()
+        twins = [world.held(FIELDNOTES), world.hub.token(CLAUDE, "Fieldnotes")]
+        world.bao.new_version(FIELDNOTES, {"token": twins[held]})
+        before = world.hub.values()
+        assert world.run(FIELDNOTES) is Outcome.DONE
+        assert world.hub.values() == before - {twins[held]} | {world.held(FIELDNOTES)}
+
+    def test_a_token_left_by_a_mint_whose_answer_was_lost_stops_no_later_plan(self):
+        world = World()
+        assert world.run(FIELDNOTES) is Outcome.DONE  # the leaf's token is named after it
+        first, before = world.held(FIELDNOTES), world.hub.values()
+        world.hub.lost.add(("POST", "tokens"))
+        executor = world.executor(FIELDNOTES, day=1)
+        assert executor.run() is Outcome.FAILED
+        assert executor.abort() is Outcome.ROLLED_BACK
+        (orphan,) = world.hub.values() - before
+        world.hub.lost.clear()
+        assert world.run(FIELDNOTES, day=2) is Outcome.DONE
+        assert world.hub.values() == before - {first} | {orphan, world.held(FIELDNOTES)}
 
     def test_the_backup_s_secret_syncs_before_the_revoke_and_nothing_rolls_out(self):
         world = World()
@@ -444,21 +472,20 @@ class TestTheRuns:
         "change, error",
         [
             (
-                lambda w: w.hub.token(CLAUDE, "Fieldnotes"),
-                "2 of claude's tokens are named Fieldnotes",
-            ),
-            (
                 lambda w: w.replace(FIELDNOTES, "SECRET-opaque-token"),
-                f"the token {FIELDNOTES}#token holds is not of the form "
-                "perm:<login>.<name>.<secret>",
+                f"the token {FIELDNOTES}#token holds is not of the form perm-<login>.<id>.<secret>",
             ),
             (
-                lambda w: w.replace(FIELDNOTES, value_of("someone", "Fieldnotes", "SECRET-x")),
+                lambda w: w.replace(FIELDNOTES, w.held(FIELDNOTES).replace("perm-", "perm:")),
+                f"the token {FIELDNOTES}#token holds is not of the form perm-<login>.<id>.<secret>",
+            ),
+            (
+                lambda w: w.replace(FIELDNOTES, value_of("someone", HELD, "SECRET-x")),
                 f"the token {FIELDNOTES}#token holds carries login someone, but is claude's",
             ),
             (
-                lambda w: w.replace(FIELDNOTES, value_of("claude", "Renamed", "SECRET-x")),
-                "0 of claude's tokens are named Renamed",
+                lambda w: w.replace(FIELDNOTES, value_of("claude", CARD_S, "SECRET-x")),
+                f"none of claude's tokens has id {CARD_S}",
             ),
         ],
     )
@@ -482,7 +509,7 @@ class TestTheRuns:
 
     def test_a_token_neither_youtrack_nor_hub_takes_stops_the_plan_before_it_mints(self):
         world = World()
-        world.bao.new_version(FIELDNOTES, {"token": value_of("claude", "Gone", "SECRET-gone")})
+        world.bao.new_version(FIELDNOTES, {"token": value_of("claude", "46-99", "SECRET-gone")})
         executor = world.executor(FIELDNOTES)
         assert executor.run() is Outcome.FAILED
         assert world.failure().error == (
@@ -509,16 +536,18 @@ class TestTheRuns:
         world.hub.mint_answer = lambda made: {"id": made["id"]}
         executor = world.executor(FIELDNOTES)
         assert executor.run() is Outcome.FAILED
-        assert world.failure().error == "Hub's answer to the mint of token m-1 carries no token"
+        assert (
+            world.failure().error == f"Hub's answer to the mint of token {MINTED} carries no token"
+        )
         assert executor.abort() is Outcome.ROLLED_BACK
-        assert "m-1" not in world.hub.tokens and world.hub.values() == world.initial
+        assert MINTED not in world.hub.tokens and world.hub.values() == world.initial
         assert world.held(FIELDNOTES) in world.initial
 
     @pytest.mark.parametrize(
         "answered, error",
         [
             (
-                "perm:Y2xhdWRl.Qm9ndXM=.SECRET-bogus",
+                "perm-Y2xhdWRl.NDYtOTk=.SECRET-bogus",
                 "neither YouTrack nor Hub takes the new token: GET /hub/api/rest/users/me: "
                 "HTTP 401: can't be used here",
             ),
@@ -574,7 +603,7 @@ class TestTheRuns:
             for e in world.recorder.events
             if isinstance(e, Finished) and e.step.id == REVOKE and e.ok
         ]
-        assert revoke.detail == "token t-1 of claude was revoked already"
+        assert revoke.detail == f"token {HELD} of claude was revoked already"
         assert old not in world.hub.values() and world.hub.minted == 1
 
     def test_a_token_revoked_meanwhile_is_gone_as_the_revoke_wants(self):
@@ -584,19 +613,19 @@ class TestTheRuns:
         def meanwhile():
             lists.append(True)
             if len(lists) == 3:  # the revoke's, after the mint's two
-                del world.hub.tokens["t-1"]
+                del world.hub.tokens[HELD]
 
         world.hub.after["GET", "tokens"] = meanwhile
         assert world.run(FIELDNOTES) is Outcome.DONE
         (delete,) = requests_to(world, "DELETE", "token")
-        assert delete[1].endswith("/permanenttokens/t-1") and "t-1" not in world.hub.tokens
+        assert delete[1].endswith(f"/permanenttokens/{HELD}") and HELD not in world.hub.tokens
 
     def test_a_token_hub_still_lists_after_its_revoke_fails_the_step_that_landed(self):
         world = World()
-        world.hub.kept.add("t-1")
+        world.hub.kept.add(HELD)
         executor = world.executor(FIELDNOTES)
         assert executor.run() is Outcome.FAILED
-        assert world.failure().error == "Hub still lists token t-1 of claude after its revoke"
+        assert world.failure().error == f"Hub still lists token {HELD} of claude after its revoke"
         with pytest.raises(AbortRefused, match="a revoked YouTrack permanent token cannot be"):
             executor.abort()
 
@@ -607,7 +636,7 @@ class TestTheRuns:
         def gone():
             proved.append(True)
             if len(proved) == 2:  # the proof's, after the mint's lookup of the old token
-                del world.hub.tokens["m-1"]
+                del world.hub.tokens[MINTED]
 
         world.hub.after["GET", "me"] = gone
         executor = world.executor(FIELDNOTES)
@@ -615,7 +644,7 @@ class TestTheRuns:
         failure = world.failure()
         assert (failure.step.id, failure.error) == (
             REVOKE,
-            "Hub lists no token m-1 of claude, the one the plan minted: token t-1 stays",
+            f"Hub lists no token {MINTED} of claude, the one the plan minted: token {HELD} stays",
         )
         assert requests_to(world, "DELETE", "token") == []
         assert executor.abort_blocker() is None
@@ -656,10 +685,10 @@ class TestTheSteps:
         world = World()
         ctx = Ctx(world.bao)
         mint = Mint(world.hub, FIELDNOTES, "token", f"{FIELDNOTES}#token")
-        assert mint.run(ctx) == "token m-1 of claude, with the scope of token t-1"
+        assert mint.run(ctx) == f"token {MINTED} of claude, with the scope of token {HELD}"
         staged = dict(ctx.values)
-        assert (staged[OLD], staged[NEW]) == ("t-1", "m-1") and value_name("token") in staged
-        assert mint.run(ctx) == "token m-1 of claude, with the scope of token t-1"
+        assert (staged[OLD], staged[NEW]) == (HELD, MINTED) and value_name("token") in staged
+        assert mint.run(ctx) == f"token {MINTED} of claude, with the scope of token {HELD}"
         assert world.hub.minted == 1 and ctx.values == staged
 
     def test_a_mint_undone_revokes_the_token_it_minted_and_nothing_once_it_is_gone(self):
@@ -668,9 +697,9 @@ class TestTheSteps:
         mint = Mint(world.hub, FIELDNOTES, "token", f"{FIELDNOTES}#token")
         assert mint.undo(ctx) == "nothing was minted"
         mint.run(ctx)
-        assert mint.undo(ctx) == "token m-1 revoked"
-        assert "m-1" not in world.hub.tokens
-        assert mint.undo(ctx) == "token m-1 was revoked already"
+        assert mint.undo(ctx) == f"token {MINTED} revoked"
+        assert MINTED not in world.hub.tokens
+        assert mint.undo(ctx) == f"token {MINTED} was revoked already"
 
     def test_a_counterpart_the_store_lacks_stops_the_mint_before_it_reaches_hub(self):
         world = World()
@@ -694,7 +723,7 @@ class TestHub:
 
     def test_a_token_no_service_takes_is_hub_s_refusal(self):
         with pytest.raises(YouTrackError) as e:
-            hub.owner("perm:eA==.eQ==.SECRET-z", World().hub)
+            hub.owner("perm-eA==.eQ==.SECRET-z", World().hub)
         assert e.value.status == 401 and "SECRET" not in str(e.value)
 
     def test_the_tokens_are_read_page_by_page(self):
@@ -734,16 +763,20 @@ class TestHub:
     @pytest.mark.parametrize(
         "value, found",
         [
-            (value_of("jeeves", "Card", "SECRET-s"), ("jeeves", "Card")),
-            (value_of("j", "a.b#c", "SECRET-s"), ("j", "a.b#c")),
+            ("perm-amVldmVz.NDYtNQ==.SECRET-s", ("jeeves", "46-5")),
+            ("perm-amVldmVz.NDYtNQ.SECRET-s", ("jeeves", "46-5")),
+            ("perm-b3BlcmF0b3I.NDYtMTI.SECRET-s", ("operator", "46-12")),
             ("SECRET-plain", None),
-            ("perm:SECRET-plain", None),
-            ("perm:amVldmVz.Q2FyZA==.", None),
-            ("perm:amVldmVz.Q2FyZA==.SECRET.more", None),
-            ("perm:not*base64.Q2FyZA==.SECRET-s", None),
-            ("perm:/w==.Q2FyZA==.SECRET-s", None),
-            ("token:amVldmVz.Q2FyZA==.SECRET-s", None),
+            ("perm-SECRET-plain", None),
+            ("perm-amVldmVz.NDYtNQ==.", None),
+            ("perm-amVldmVz..SECRET-s", None),
+            ("perm-amVldmVz.NDYtNQ==.SECRET.more", None),
+            ("perm-amVldmVz.NDYtN.SECRET-s", None),
+            ("perm-not*base64.NDYtNQ==.SECRET-s", None),
+            ("perm-/w==.NDYtNQ==.SECRET-s", None),
+            ("perm:amVldmVz.NDYtNQ==.SECRET-s", None),
+            ("token-amVldmVz.NDYtNQ==.SECRET-s", None),
         ],
     )
-    def test_the_login_and_name_a_token_carries(self, value, found):
+    def test_the_login_and_id_a_token_carries(self, value, found):
         assert hub.carried(value) == found

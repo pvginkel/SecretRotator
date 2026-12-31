@@ -56,17 +56,16 @@ class Mint(Step):
     """Finds the token the leaf holds, then mints a new permanent token for its owner, named after
     the leaf and key, with the found token's scope, and stages the found token's id, its owner,
     and the new token's id and value. The owner is whom the token belongs to, asked with the token
-    itself, so the leaf carries no user name. The token is found among the owner's by the name its
-    value carries: the login it carries must be the owner's, and exactly one of the owner's tokens
-    must have that name; else which one the leaf holds cannot be told, and the step mints nothing.
+    itself, so the leaf carries no user name. The token is found among the owner's by the id its
+    value carries: the login it carries must be the owner's, and one of the owner's tokens must
+    have that id; else which one the leaf holds cannot be told, and the step mints nothing.
     It verifies by finding the new token's id under its name among the owner's tokens. A re-run
     with a token minted mints none: it looks that one up again.
 
     Its undo revokes the token it minted. On a run that finds nothing minted, every failure before
     the mint, and the mint refused (a 4xx answer), report that the step did not land. A mint whose
     answer is lost leaves a token no one holds, named after the leaf, which the operator revokes
-    on Hub: until then, the plan cannot tell which token the leaf holds once that one is named
-    after the leaf too."""
+    on Hub; it stops no later plan, since each finds the token the leaf holds by its id."""
 
     type = "youtrack_token.mint"
     mutates = True
@@ -87,18 +86,17 @@ class Mint(Step):
         unknown = f"which of {owner.login}'s tokens {where} holds cannot be told"
         if carried is None:
             raise StepFailed(
-                f"the token {where} holds is not of the form perm:<login>.<name>.<secret>: "
-                f"{unknown}"
+                f"the token {where} holds is not of the form perm-<login>.<id>.<secret>: {unknown}"
             )
-        login, name = carried
+        login, id = carried
         if login != owner.login:
             raise StepFailed(
                 f"the token {where} holds carries login {login}, but is {owner.login}'s: {unknown}"
             )
-        named = [token for token in hub.tokens(admin, owner.id) if token.name == name]
-        if len(named) != 1:
-            raise StepFailed(f"{len(named)} of {owner.login}'s tokens are named {name}: {unknown}")
-        return owner, named[0]
+        for token in hub.tokens(admin, owner.id):
+            if token.id == id:
+                return owner, token
+        raise StepFailed(f"none of {owner.login}'s tokens has id {id}: {unknown}")
 
     def run(self, ctx: Context) -> str:
         fresh = ctx.staged(NEW) is None

@@ -49,17 +49,21 @@ def owner(token: str, opener: Callable | None) -> Owner:
 
 
 def carried(value: str) -> tuple[str, str] | None:
-    """The login and the token name a permanent token's value carries, base64 in its first two
-    parts: perm:<login>.<name>.<secret>. None for a value not of that form."""
-    prefix, _, rest = value.partition(":")
+    """The login and the token id a permanent token's value carries, base64 in its first two
+    parts, with its padding or without: perm-<login>.<id>.<secret>. The id is the one Hub lists
+    the token by. None for a value not of that form."""
+    prefix, _, rest = value.partition("-")
     parts = rest.split(".")
     if prefix != "perm" or len(parts) != 3 or not parts[2]:
         return None
     try:
-        login, name = (base64.b64decode(part, validate=True).decode() for part in parts[:2])
+        login, id = (
+            base64.b64decode(part + "=" * (-len(part) % 4), validate=True).decode()
+            for part in parts[:2]
+        )
     except (binascii.Error, UnicodeDecodeError):
         return None
-    return (login, name) if login and name else None
+    return (login, id) if login and id else None
 
 
 def _tokens_path(user: str) -> str:

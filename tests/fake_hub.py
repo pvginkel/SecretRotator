@@ -1,6 +1,6 @@
 """YouTrack's /api/users/me and its built-in Hub's /users/me and permanent tokens over HTTP, as an
 opener for secret_rotator.youtrack.YouTrack: users by Hub id, each token with its owner, name,
-scope and value, perm:<login>.<name>.<secret> as YouTrack 2026.2 makes them, and a bearer taken
+scope and value, perm-<login>.<id>.<secret> as YouTrack 2026.2 makes them, and a bearer taken
 only by the services its token's scope names. An admin lists, mints and revokes any user's tokens;
 any other user only their own. A mint's answer carries the new token's value, as Hub's
 documentation has it."""
@@ -24,9 +24,9 @@ def b64(text):
     return base64.b64encode(text.encode()).decode()
 
 
-def value_of(login, name, secret):
-    """A permanent token's value as YouTrack makes it."""
-    return f"perm:{b64(login)}.{b64(name)}.{secret}"
+def value_of(login, id, secret):
+    """A permanent token's value as YouTrack makes it, id the token's in Hub."""
+    return f"perm-{b64(login)}.{b64(id)}.{secret}"
 
 
 class FakeResponse(io.BytesIO):
@@ -48,6 +48,7 @@ class FakeHub:
         self.kept = set()  # ids of tokens whose revoke Hub answers but does not do
         self.before_revoke = None  # called with a token's id as its revoke is done
         self.mint_answer = lambda made: made  # what a mint answers, from what it would
+        self.made = 0  # the tokens made, by hand or minted; the last one's id is 46-<made>
         self.minted = 0
         self.top = None  # the largest page Hub answers; None: as asked
 
@@ -57,10 +58,15 @@ class FakeHub:
 
     def token(self, user, name, scope=(YOUTRACK,), secret=None):
         """A token of the user, made by hand; its value."""
-        n = len(self.tokens) + 1
-        value = value_of(self.users[user]["login"], name, secret or f"SECRET-hand-made-{n}")
-        self.tokens[f"t-{n}"] = {"user": user, "name": name, "scope": list(scope), "value": value}
-        return value
+        return self.make(user, name, scope, secret or f"SECRET-hand-made-{self.made + 1}")[1]
+
+    def make(self, user, name, scope, secret):
+        """The id and the value of a new token of the user."""
+        self.made += 1
+        id = f"46-{self.made}"
+        value = value_of(self.users[user]["login"], id, secret)
+        self.tokens[id] = {"user": user, "name": name, "scope": list(scope), "value": value}
+        return id, value
 
     def owned(self, user):
         """(name, value) of the user's tokens."""
@@ -162,10 +168,8 @@ class FakeHub:
     def mint(self, user, body):
         assert set(body) == {"name", "scope"}, body
         self.minted += 1
-        id = f"m-{self.minted}"
-        value = value_of(self.users[user]["login"], body["name"], f"SECRET-minted-{self.minted}")
         scope = [s["id"] for s in body["scope"]]
-        self.tokens[id] = {"user": user, "name": body["name"], "scope": scope, "value": value}
+        id, value = self.make(user, body["name"], scope, f"SECRET-minted-{self.minted}")
         made = {"id": id, "token": value, "$type": "PermanentToken"}
         return self.answer(200, self.mint_answer(made))
 
