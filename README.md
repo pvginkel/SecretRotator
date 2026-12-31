@@ -4,8 +4,8 @@ Automated OpenBao secret rotation for the homelab. The `secret-rotator` command 
 of OpenBao's `kv` mount against its rotation annotations, rotates the keys that are due, and rolls
 each new value out to its consumers. A data key's annotations are one custom-metadata entry,
 `rotation_<key>`, a JSON object of its kind, interval, args, activation, `expires_at` and notes.
-The rotator's run state — each key's rotation stamp, each leaf's status — is its own leaf,
-`kv/rotator/state`, never a secret leaf's metadata.
+The rotator's run state — each key's rotation stamp, each leaf's status, each VM a rotation left
+up — is its own leaf, `kv/rotator/state`, never a secret leaf's metadata.
 
 - The design: AnsibleSpecs `secret-rotation/design.md`, and each leaf's kind, interval and
   activation in `secret-rotation/catalog.md`.
@@ -17,9 +17,9 @@ The rotator's run state — each key's rotation stamp, each leaf's status — is
 
 | Command | What it does |
 |---|---|
-| `secret-rotator audit [--keys FILE]` | Checks every leaf against the annotation contract. Offline with `--keys`: the seed over FILE's key names. |
-| `secret-rotator annotate [--apply]` | Makes each seed leaf's custom metadata exactly its `rotation_<key>` entries by metadata patch: it adds or changes the entries, removes every other key, sets an automatic leaf's `max_versions` to 20, and creates the marker leaves the seed declares. A dry run without `--apply` lists every write. |
-| `secret-rotator plan <path> [--keys FILE [--snapshot FILE]]` | Prints the leaf's plans and executes nothing. Offline with `--keys`; with `--snapshot`, the plan takes the ExternalSecrets it syncs and the workloads it rolls out from FILE, a read-only snapshot of the prd cluster's ExternalSecrets, Deployments, StatefulSets and DaemonSets (`plan --help` prints the `kubectl get` that takes it). Without it, an offline plan that reads the cluster cannot be built: one of a leaf activated through the cluster, or of a `terraform` marker. |
+| `secret-rotator audit [--keys FILE]` | Checks every leaf against the annotation contract, and against the prd cluster: whether an ExternalSecret still references each `eso/prd/*` leaf or a copy of it, and whether each workload an `activate` names exists. Offline with `--keys`: the seed over FILE's key names, without the cluster. |
+| `secret-rotator annotate [--apply]` | Makes each seed leaf's custom metadata exactly its `rotation_<key>` entries by metadata patch: it adds or changes the entries, removes every other key, sets an automatic leaf's `max_versions` to 20, and creates the marker leaves the seed declares. A dry run without `--apply` lists every write. With and without `--apply`, it names each key the seed may have forgotten: one without fields of its own, on a leaf of several keys, that takes a default kind which any added key would take. |
+| `secret-rotator plan <path> [--keys FILE [--snapshot FILE]]` | Prints the leaf's plans and executes nothing. Offline with `--keys`; with `--snapshot`, the audit's checks against the cluster, the ExternalSecrets the plan syncs and the workloads it rolls out come from FILE, a read-only snapshot of the prd cluster's ExternalSecrets, Deployments, StatefulSets and DaemonSets (`plan --help` prints the `kubectl get` that takes it). Without it, an offline plan that reads the cluster cannot be built: one of a leaf activated through the cluster, or of a `terraform` marker. |
 | `secret-rotator run <path>` | Runs one plan of the leaf in the terminal, its operator steps as prompts. A plan a failure stopped offers Retry, Abort (roll back) and Details. Then pushes the run state's metrics. |
 | `secret-rotator ui` | The operator's terminal UI. It lists every plan with an operator step as a box, due or not: the plans in flight and failed first, then by when they fall due, the earliest first, then those of keys without a due date. It runs one plan at a time as a wizard: each operator step is a screen, and the tool steps between them show their progress. An `external` key's box shows the key's notes and Done, which stamps it. `f` narrows the list to the selected box's type, a `manual` key's credential type or else its kind. |
 | `secret-rotator run` | The nightly run. It ends by pushing its metrics. |
@@ -53,10 +53,16 @@ with a step on such VMs (`Step.vms`) starts with a `vm.start` of each, which fin
 PVE node (SSH as `ansible`, `sudo -n pvesh`), starts it if it is stopped (`sudo -n qm` on the VM's
 node), hands the steps on it where it runs, `<node>/<vmid>`, and waits up to 15 min until its guest
 agent and what the plan acts on in it answer. A VM the PVE cluster does not list is absent: there
-is nothing to start, and where it runs is handed on as `absent`. Once the plan is done, rolled back
-or stopped failed, the executor shuts the VM down again if the plan started it, and leaves running
-one it found running. A VM that does not answer in time skips the nightly run's plan and fails a
-`run <path>` one.
+is nothing to start, and where it runs is handed on as `absent`. A list that holds VMs without their
+names, as those of an offline node, shows no VM absent, and the step fails. Once the plan is done,
+rolled back or stopped failed, the executor shuts the VM down again if the plan started it, and
+leaves running one it found running. A VM that does not answer in time skips the nightly run's plan
+and fails a `run <path>` one.
+
+A shutdown that fails fails no plan. The VM then has a record in the run state, `vm:<PVE name>`,
+until it is down, does not exist, or was started again by somebody else: the next plan with a step
+on it and every nightly run, after its plans, try again (`vmsteps.shut_down`), and a night that ends
+with the record standing has the VM on the standing card.
 
 The UI starts with `ssh -t ansible@srviac secret-rotator-ui` (Ansible `support/iac-agent/bin/`),
 which runs it in srviac's tmux session `secret-rotator`: a lost SSH session leaves the UI running
@@ -145,14 +151,19 @@ series `metrics.HELP` names.
   `true` as `ansible` on each always-up host, and one that does not answer skips the nightly plan.
   It runs Ansible's `playbooks/rotate-ansible-key.yml` through `ansible.run` and commits the public
   half to the Ansible repo's `ansible/roles/bootstrap/files/ansible.pub` through `github.commit`,
-  under its own token `rotator/ssh-key/credentials`.
+  under its own token `rotator/ssh-key/credentials`. The undo of its first run, which takes the new
+  key off again, skips a host that does not answer until the leaf may have been written
+  (`Step.undo_skips`); every other run and undo fails there.
   `kinds/manual/types/<type>.md` holds one document per credential type: the standard instructions a
   `manual` key's `type` arg picks, under a front matter of the credential's name, the shape a pasted
   value has (and whether it is entered as lines) and whether it expires.
 - `src/secret_rotator/seed.yaml` holds the annotations `annotate` writes, transcribed from the
   catalog, in a compact form: per leaf, a default and per-key fields under `keys:`, which `annotate`
   expands into one entry per data key. `store-keys.json` lists the store's leaves and key names,
-  without values, for the offline `--keys` runs and the seed's tests.
+  without values, for the offline `--keys` runs and the seed's tests. A key added to a leaf gets
+  fields of its own under `keys:`, whatever the leaf's default. `tests/test_seed.py` lists the keys
+  that are not alone on their leaf and still take a default any added key would take; Ansible's
+  `docs/runbooks/openbao.md` and `notifications.md` name the same ones.
 - `dashboards/` holds the Grafana dashboards the build publishes, one `*.json` file each.
 
 ## Development
