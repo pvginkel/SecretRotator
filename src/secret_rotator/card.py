@@ -1,5 +1,6 @@
 """The standing card (design §3.3, R16): one open ANS card with the switches' tag carries what is
-open — findings, failed rotations and activations, plans stopped or skipped, manual rotations due.
+open — findings, failed rotations and activations, plans stopped or skipped, VMs a rotation left up,
+manual rotations due.
 A run rewrites its description to the current list and comments with what changed; a run that
 changes nothing touches nothing; with nothing open and no card open, none is made. The operator
 closes the card once it is actioned, and the next finding opens a new one.

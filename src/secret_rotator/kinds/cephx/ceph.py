@@ -21,7 +21,7 @@ import yaml
 from secret_rotator.ansiblesteps import ANSIBLE_DIR, Ran
 from secret_rotator.cluster import Ref
 from secret_rotator.model import StepFailed
-from secret_rotator.vmsteps import DEV_VM, RUNNING, Pve, said
+from secret_rotator.vmsteps import DEV_VM, RUNNING, Pve, Unnamed, said
 
 CEPH = ("microceph.ceph",)
 QM_BOUND = 60  # seconds qm waits for the command in the VM
@@ -202,7 +202,11 @@ class Ceph:
     def _exec(self, command: tuple[str, ...], stdin: str, what: str) -> str:
         failures = []
         for name in self.site.guests:
-            guest = self.pve.find(name)
+            try:
+                guest = self.pve.find(name)
+            except Unnamed as e:
+                failures.append(e.error)
+                continue
             if guest is None:
                 failures.append(f"{name} does not exist")
                 continue

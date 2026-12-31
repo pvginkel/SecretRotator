@@ -2,21 +2,27 @@
 slice 061, D2 of Ansible slice 060): a step on such VMs names them (Step.vms), every plan with one
 starts with a vm.start of each (plan.build), the executor has the VM up whenever such a step or its
 undo runs, and it shuts the VM down again once the plan's run or abort ends if the plan started it.
+A VM it cannot shut down stays the rotator's: its record stands in the run state (state.LeftUp)
+until it is down, and every plan with a step on it and every nightly run tries again (shut_down).
 A VM is reached through the PVE cluster, never over SSH to itself, whose host certificate lapses
-while it is off: SSH as ansible to a PVE node, `sudo -n pvesh` there to find which node runs the VM
-and whether it runs, and `sudo -n qm` on that node to start it, to ping its guest agent and to shut
-it down. The node is looked up at each use: a VM moves between nodes. A VM the cluster does not
-list is absent, as a scratch VM is while the scratch stack does not exist."""
+while it is off: SSH as ansible to a PVE node, `sudo -n pvesh` there to find which node runs the VM,
+whether it runs and since when, and `sudo -n qm` on that node to start it, to ping its guest agent
+and to shut it down. The node is looked up at each use: a VM moves between nodes. A VM the cluster
+does not list is absent, as a scratch VM is while the scratch stack does not exist, unless the list
+holds a VM without its name, as PVE lists those of a node that is offline: it then shows no VM
+absent."""
 
+import datetime
 import json
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from secret_rotator.ansiblesteps import Ran
-from secret_rotator.model import Context, NoAnswer, Step, StepFailed, wait
-from secret_rotator.openbao import OpenBao
+from secret_rotator.model import Context, NoAnswer, Step, StepFailed, failure, wait
+from secret_rotator.openbao import OpenBao, OpenBaoError
 from secret_rotator.sshsteps import Ssh
+from secret_rotator.state import LeftUp, State
 
 # The dev cluster's one VM, off by default (Ansible terraform/prd/vms.tf: on_boot = false).
 DEV_VM = "srvk8sdev"
@@ -39,11 +45,14 @@ PVE_BOUND = SHUTDOWN_TIMEOUT + 60  # seconds: an ssh call to a node, a qm shutdo
 BOOT_BOUND, BOOT_POLL = 900, 10  # seconds: a boot of microk8s and microceph
 RUNNING, STOPPED = "running", "stopped"
 ABSENT = "absent"  # where a VM the cluster does not list runs (location_name)
+# PVE lists a VM's uptime as its node last reported it, some seconds ago: a VM reads as started that
+# much later than it was.
+UPTIME_LAG = datetime.timedelta(seconds=60)
 
 
 def started_name(guest: str) -> str:
     """The staging name that records that the plan started the VM: staged before its qm start,
-    dropped once the executor has shut it down again."""
+    dropped once the executor has shut it down again, or has it recorded as left up."""
     return f"vm.start:{guest}:started"
 
 
@@ -62,6 +71,16 @@ class Guest:
     node: str  # the PVE node it is on
     vmid: int
     status: str  # running, stopped
+    uptime: int  # seconds since it was started; 0 for one that does not run
+
+    def started_since(self, when: datetime.datetime, now: datetime.datetime) -> bool:
+        """Whether it was started after when, going by its uptime, listed now."""
+        return now - datetime.timedelta(seconds=self.uptime) > when + UPTIME_LAG
+
+
+class Unnamed(StepFailed):
+    """The PVE cluster's list does not name the VM and holds VMs without their names: the VM may be
+    one of them."""
 
 
 def said(ran: Ran, bound: int) -> str:
@@ -91,7 +110,7 @@ class Pve:
 
     def find(self, name: str) -> Guest | None:
         """The VM of that name, as the first node that answers lists the cluster's VMs; None when
-        it lists none."""
+        it lists none, Unnamed when that does not show that there is none."""
         failures = []
         for node in self.nodes:
             ran = self.ssh.run(node, RESOURCES, "")
@@ -102,17 +121,19 @@ class Pve:
                 listed = json.loads(ran.output)
             except json.JSONDecodeError:
                 raise StepFailed(f"pvesh on {node} printed no list of VMs", ran.output) from None
-            found = [
-                r
-                for r in listed
-                if r.get("type") == "qemu" and r.get("name") == name and not r.get("template")
-            ]
+            vms = [r for r in listed if r.get("type") == "qemu" and not r.get("template")]
+            found = [r for r in vms if r.get("name") == name]
             if not found:
+                if offline := sorted({r["node"] for r in vms if "name" not in r}):
+                    raise Unnamed(
+                        f"the PVE cluster does not show whether {name} exists: it lists the VMs on "
+                        f"{', '.join(offline)} without their names, as those of an offline node"
+                    )
                 return None
             if len(found) > 1:
                 raise StepFailed(f"the PVE cluster has {len(found)} VMs named {name}, not one")
             (vm,) = found
-            return Guest(name, vm["node"], int(vm["vmid"]), vm["status"])
+            return Guest(name, vm["node"], int(vm["vmid"]), vm["status"], vm["uptime"])
         raise StepFailed(f"no PVE node lists the cluster's VMs: {'; '.join(failures)}")
 
     def start(self, guest: Guest) -> None:
@@ -142,9 +163,10 @@ class Pve:
 class VmStart(Step):
     """Has the VM up for the plan's steps on it, where it runs staged for them (location_name), and
     waits until its guest agent and what each of those steps acts on answer (Step.unanswered),
-    within BOOT_BOUND: past it, NoAnswer. A VM that runs is left as it is; one that does not is
-    started, the start staged first (started_name), so whichever run of the plan ends it shuts the
-    VM down again (executor); one the cluster does not list is nothing to do. PVE refusing the
+    within BOOT_BOUND: past it, NoAnswer. A VM that runs is left as it is, one an earlier plan left
+    up the rotator's to shut down after this one; one that does not run is started, the start staged
+    first (started_name), so whichever run of the plan ends it shuts the VM down again (executor);
+    one the cluster does not list is nothing to do. PVE refusing the
     start fails it. It mutates nothing a rollback undoes: the shutdown is the executor's, whatever
     the plan's outcome."""
 
@@ -169,10 +191,14 @@ class VmStart(Step):
             return f"{self.guest} does not exist: nothing to start"
         ctx.stage(location_name(self.guest), f"{found.node}/{found.vmid}")
         if found.status == RUNNING:
-            ours = ctx.staged(started_name(self.guest)) is not None
-            done = f"{self.guest} runs on {found.node}: " + (
-                "the plan started it" if ours else "left running"
-            )
+            left = ctx.left_up.get(self.guest)
+            if ctx.staged(started_name(self.guest)) is not None:
+                whose = "the plan started it"
+            elif left is not None and not found.started_since(left.since, ctx.now):
+                whose = "left up by an earlier plan, it is shut down after this one"
+            else:
+                whose = "left running"
+            done = f"{self.guest} runs on {found.node}: {whose}"
         else:
             ctx.progress(f"{self.guest} is {found.status} on {found.node}: starting it")
             ctx.stage(started_name(self.guest), found.node)
@@ -193,21 +219,62 @@ class VmStart(Step):
         """Why a step on the VM does not answer; None when every one does."""
         return next((why for step in self.steps if (why := step.unanswered(bao))), None)
 
-    def down(self) -> str:
-        """Shuts the VM down, and says what it did or why it did not: a shutdown fails no plan."""
-        try:
-            found = self.pve.find(self.guest)
-            if found is None:
-                return f"{self.guest} does not exist"
-            if found.status == STOPPED:
-                return f"{self.guest} is stopped already"
-            self.pve.shutdown(found)
-        except StepFailed as e:
-            return f"{self.guest} is not shut down: {e.error}"
-        return f"{self.guest} shut down on {found.node}"
-
 
 def starts(pve: Pve, steps: Sequence[Step]) -> list[Step]:
     """A vm.start of each VM a step names (Step.vms), in the order the steps first name them."""
     guests = dict.fromkeys(guest for step in steps for guest in step.vms)
     return [VmStart(pve, guest, [s for s in steps if guest in s.vms]) for guest in guests]
+
+
+@dataclass(frozen=True)
+class Shutdown:
+    """How the shutdown of a VM the rotator started ended."""
+
+    line: str  # what it did, or why the VM is still up
+    left: LeftUp | None  # the VM's record as it stands in the run state now
+    lost: bool = False  # it is still up, and that could not be recorded
+
+
+def shut_down(
+    pve: Pve,
+    state: State,
+    guest: str,
+    standing: LeftUp | None,
+    *,
+    started: bool,
+    follow: Callable[[], None],
+    clock: Callable[[], datetime.datetime],
+) -> Shutdown:
+    """Shuts down a VM the rotator started, and has its record in the run state follow: gone once
+    the VM is stopped or absent, or was started again by somebody else, who has it left running;
+    kept, with why, while it is still up. Nothing that goes wrong is raised: a shutdown fails no
+    rotation. standing: the record of it that stands; started: the plan that ends here started the
+    VM itself, so nobody else did since; follow: has the login key follow its leaf."""
+    tried = clock()
+    try:
+        follow()
+        line = _down(pve, guest, None if started else standing, clock)
+        left = None
+    except Exception as e:
+        why, _ = failure(e)
+        line = f"{guest} is not shut down: {why}"
+        left = LeftUp(tried if started else standing.since, why)
+    if left != standing:
+        try:
+            state.leave_up(guest, left)
+        except OpenBaoError as e:
+            unrecorded = f"{line}. That is not recorded in the run state: {e}"
+            return Shutdown(unrecorded, standing, lost=left is not None)
+    return Shutdown(line, left)
+
+
+def _down(pve: Pve, guest: str, left: LeftUp | None, clock: Callable[[], datetime.datetime]) -> str:
+    found = pve.find(guest)
+    if found is None:
+        return f"{guest} does not exist"
+    if found.status == STOPPED:
+        return f"{guest} is stopped already"
+    if left is not None and found.started_since(left.since, clock()):
+        return f"{guest} was started again by somebody else: left running"
+    pve.shutdown(found)
+    return f"{guest} shut down on {found.node}"

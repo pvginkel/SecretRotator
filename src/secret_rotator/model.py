@@ -4,7 +4,7 @@ step runs in, and the events its run reaches a renderer by."""
 import abc
 import datetime
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
@@ -13,7 +13,7 @@ from secret_rotator.github import GitHubError
 from secret_rotator.jenkins import JenkinsError
 from secret_rotator.kube import KubeError
 from secret_rotator.openbao import OpenBao, OpenBaoError
-from secret_rotator.state import State
+from secret_rotator.state import LeftUp, State
 from secret_rotator.youtrack import YouTrackError
 
 
@@ -83,6 +83,7 @@ class Context(Protocol):
     bao: OpenBao
     state: State  # the run state, which kv.stamp writes
     now: datetime.datetime  # UTC
+    left_up: Mapping[str, LeftUp]  # the VMs earlier plans started and could not shut down
 
     def progress(self, detail: str) -> None:
         """A live detail of the running step: `1/2 Ready`."""

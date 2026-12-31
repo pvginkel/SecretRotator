@@ -15,7 +15,10 @@ A VM that may be off is up whenever a step on it (Step.vms) or its undo runs: th
 brings it up, the first time a run or an abort needs it (vmsteps). Each run and each abort ends by
 shutting down every VM the plan's staging leaf records the plan started, whatever its outcome, so a
 plan resumed or rolled back leaves a VM as it found it; the record lives as long as the staging
-leaf, so a later process shuts down a VM an earlier one started.
+leaf, so a later process shuts down a VM an earlier one started. A VM of the plan's that a run
+before it, of any plan, could not shut down is shut down with them. One that cannot be shut down is
+recorded in the run state, before the staging leaf goes, and is a line of the run: it changes
+nothing of how the run or abort ends.
 
 In a plan with a step that logs in to a host as ansible (Plan.logs_in), the file every such login
 names holds the key its leaf holds (ansiblekey) before each step, undo and re-run, and before the
@@ -47,8 +50,8 @@ from secret_rotator.model import (
 from secret_rotator.openbao import OpenBao, OpenBaoError
 from secret_rotator.plan import Plan
 from secret_rotator.staging import NOT_LANDED, ROLLBACK, STEP, InFlight, Staging, flights
-from secret_rotator.state import LeafState, State
-from secret_rotator.vmsteps import VmStart, started_name
+from secret_rotator.state import LeafState, LeftUp, State
+from secret_rotator.vmsteps import VmStart, shut_down, started_name
 
 
 class Stand(StrEnum):
@@ -133,6 +136,7 @@ class _RunContext:
         self.bao = executor.bao
         self.state = executor.state
         self.now = executor.clock()
+        self.left_up = executor.left_up
 
     def progress(self, detail: str) -> None:
         if (stop := self.executor._stop_in(self.action)) is not None:
@@ -186,9 +190,12 @@ class Executor:
         self.kind = plan.target.kind
         self.failure: Finished | None = None  # the last failed line: Details, the Telegram message
         self.skip: Skipped | None = None  # why an unattended run skipped the plan
-        # What the end of the last run or abort did with the VMs the plan started: one line each.
+        # What the end of the last run or abort did with the VMs the plan started and those left
+        # up before it: one line each.
         self.settled: list[str] = []
         self.starts = {s.guest: s for s in plan.steps if isinstance(s, VmStart)}
+        # The VMs recorded as left up when this run or abort began, until its end shuts them down.
+        self.left_up: dict[str, LeftUp] = {}
         self._up: set[str] = set()  # the VMs this run or abort has up
         self._unattended = False
         self._stop: Abandon | None = None
@@ -209,7 +216,10 @@ class Executor:
     def load(self) -> Stand:
         flight = flights(self.bao).get(self.leaf)
         self.staging.load()
-        self.at, self.stand = stand_of(self.plan, flight, self.state.of(self.leaf).status)
+        stored = self.state.read()
+        status = stored.leaves.get(self.leaf, LeafState()).status
+        self.at, self.stand = stand_of(self.plan, flight, status)
+        self.left_up = stored.vms
         return self.stand
 
     def run(self, *, unattended: bool = False) -> Outcome:
@@ -254,6 +264,7 @@ class Executor:
         self._stop = None
         self._unattended = unattended
         self._up = set()
+        self.left_up = {}
         self.settled = []
         self.skip = None
 
@@ -275,14 +286,29 @@ class Executor:
             self.ansible_key.follow(self.bao)
 
     def _settle(self) -> None:
-        """Every VM the plan recorded it started shut down, logging in with the key the Ansible key
-        leaf holds, and its record dropped."""
-        started = [g for g in self.starts if self.staging.get(started_name(g)) is not None]
-        if started:
-            self._follow()
-        for guest in started:
-            self.settled.append(self.starts[guest].down())
-            self.staging.drop(started_name(guest))
+        """Every VM the plan recorded it started, and every one of its VMs left up before it, shut
+        down, logging in with the key the Ansible key leaf holds (vmsteps.shut_down). The plan's
+        record goes once the VM is down or the run state has it as left up."""
+        for guest, start in self.starts.items():
+            started = self.staging.get(started_name(guest)) is not None
+            standing = self.left_up.pop(guest, None)
+            if not started and standing is None:
+                continue
+            ended = shut_down(
+                start.pve,
+                self.state,
+                guest,
+                standing,
+                started=started,
+                follow=self._follow,
+                clock=self.clock,
+            )
+            self.settled.append(ended.line)
+            if started and not ended.lost:
+                try:
+                    self.staging.drop(started_name(guest))
+                except OpenBaoError as e:
+                    self.settled.append(f"{guest}: the plan's record of its start is not gone: {e}")
 
     def _end(self) -> None:
         """The plan is no longer in flight: the VMs it started are shut down, then its staging

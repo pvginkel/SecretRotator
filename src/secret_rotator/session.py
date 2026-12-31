@@ -78,7 +78,7 @@ class Session:
     def attempt(self, action: Callable[[], Outcome]) -> Outcome | None:
         """The executor's run or abort, run again once the operator has a dead holder's lock
         broken; None when it got to no outcome, which is said. What its end did with the VMs the
-        plan started is said too."""
+        plan started and those left up before it is said too."""
         e = self.executor
         while True:
             try:

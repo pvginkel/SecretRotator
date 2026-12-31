@@ -490,6 +490,21 @@ class TestTheRuns:
         )
         assert executor.abort() is Outcome.CANCELLED
 
+    def test_one_on_an_offline_node_is_passed_over(self):
+        world = World()
+        srvceph1, *others = world.pve_cluster.vms
+        world.pve_cluster.offline = {srvceph1.node}
+        assert world.run() is Outcome.DONE
+        for vm in others:
+            vm.status = "stopped"
+        world.pve_cluster.vms = [srvceph1, *others]
+        assert world.executor(day=400).run() is Outcome.FAILED
+        assert world.failure().error == (
+            "no Ceph VM of prd answers: the PVE cluster does not show whether srvceph1 exists: it "
+            f"lists the VMs on {srvceph1.node} without their names, as those of an offline node; "
+            "srvceph2 is stopped; srvceph3 is stopped"
+        )
+
     def test_no_ceph_vm_answering_stops_it_before_any_change(self):
         world = World()
         srvceph1, srvceph2, srvceph3 = world.pve_cluster.vms

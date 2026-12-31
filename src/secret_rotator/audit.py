@@ -240,7 +240,7 @@ def live_store(bao: OpenBao, *, runs: bool = False) -> dict[str, Leaf]:
     """Every leaf of the mount with its metadata and key names; no value is read. With runs, each
     leaf's run state and plan in flight too, read from the rotator's working leaves: the state
     leaf, and the staging leaves with the values the plans in flight staged."""
-    states = read_state(bao)[1] if runs else {}
+    states = read_state(bao).leaves if runs else {}
     flying = flights(bao) if runs else {}
     return {
         path: Leaf(

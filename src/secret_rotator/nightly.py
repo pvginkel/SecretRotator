@@ -4,7 +4,8 @@ a plan with an operator step is marked manual-due and never started (design §4.
 each plan acts on answers, the health of its rollout targets and of the Argo Applications it syncs,
 and the plans under the executor, a failed one rolled back by the run itself (ruling D2). A VM that
 may be off a plan needs is started for it and shut down after (vmsteps); one that does not answer
-then skips the plan for the night. Last the standing card, the digest and the metrics (design §3.4):
+then skips the plan for the night. After the plans, every VM a rotation left up is tried again, and
+one still up goes on the card. Last the standing card, the digest and the metrics (design §3.4):
 the run health every night, the lock held included, the state and the findings once it audited the
 store. One plan's failure never ends the run: it exits non-zero only when the run itself broke."""
 
@@ -30,12 +31,12 @@ from secret_rotator.plan import Kind, Plan, PlanError, make, split
 from secret_rotator.schedule import KeySchedule
 from secret_rotator.sshsteps import Ssh
 from secret_rotator.staging import flights
-from secret_rotator.state import LeafState, State
+from secret_rotator.state import LeafState, LeftUp, State
 from secret_rotator.switches import Switches
 from secret_rotator.telegram import TOKEN as BOT_TOKEN
 from secret_rotator.telegram import Telegram, TelegramError, failed
 from secret_rotator.terminal import due_text, plan_lines, took
-from secret_rotator.vmsteps import Pve
+from secret_rotator.vmsteps import Pve, shut_down
 from secret_rotator.youtrack import TOKEN as CARD_TOKEN
 from secret_rotator.youtrack import Card, YouTrack, YouTrackError
 
@@ -197,6 +198,7 @@ class Night:
         self.manual: dict[str, list[tuple[str, datetime.date]]] = {}  # due, per leaf
         self.upcoming: dict[str, list[tuple[str, datetime.date]]] = {}  # warned, not due yet
         self.failed_tonight: set[str] = set()
+        self.left_up: dict[str, LeftUp] = {}  # the records of the VMs a rotation left up
 
     def go(self) -> int:
         began = self.clock()
@@ -211,6 +213,7 @@ class Night:
             self.push_metrics(began, audited=False)
             return 1 if self.broken else 0
         self.store.update(live_store(self.bao, runs=True))
+        self.left_up = self.state.read().vms
         self.result = audit(self.store, self.cluster.referenced(), self.kinds)
         report(self.result, self.store, self.out)
         self.find_card()
@@ -225,6 +228,7 @@ class Night:
             self.forewarn(plan)
         if self.deferred:
             self.out(f"{self.deferred} plan(s) past the cap: the next nights take them")
+        self.shut_down_left_up()
         self.post_card()
         self.digest()
         self.push_metrics(began, audited=True)
@@ -452,9 +456,51 @@ class Night:
         self.refresh(leaf)
 
     def settled(self, executor: Executor) -> None:
-        """What the end of the executor's run or abort did with the VMs the plan started."""
+        """What the end of the executor's run or abort did with the VMs the plan started and those
+        left up before it."""
         for line in executor.settled:
             self.out(f"    {line}")
+
+    def shut_down_left_up(self) -> None:
+        """Tries again to shut down every VM a rotation started and left up, tonight's plans' among
+        them, under the lock as a plan is; what goes wrong is a line of the log, and the VMs whose
+        record stands after it go on the card."""
+        try:
+            self.left_up = self.state.read().vms
+            if not self.left_up:
+                return
+            vms = ", ".join(sorted(self.left_up))
+            self.out(f"── left up by a rotation: {vms}")
+            if self.dry_run:
+                self.out("    not shut down: a dry run")
+                return
+            with self.lock.held(f"shutdown of {vms}"):
+                self.left_up = self.state.read().vms
+                pve = self.pve or Pve()
+                for vm, standing in sorted(self.left_up.items()):
+                    ended = shut_down(
+                        pve,
+                        self.state,
+                        vm,
+                        standing,
+                        started=False,
+                        follow=self.follow,
+                        clock=self.now,
+                    )
+                    self.out(f"    {ended.line}")
+                    if ended.left is None:
+                        del self.left_up[vm]
+                    else:
+                        self.left_up[vm] = ended.left
+        except LockHeld as e:
+            self.out(f"    not shut down: the lock is held: {e.holder}")
+        except Exception as e:  # it stops neither the card, the digest nor the metrics
+            self.out(f"    error: {problem(e)}")
+
+    def follow(self) -> None:
+        """The rotator's Ansible key file holds the key its leaf holds."""
+        if self.ansible_key is not None:
+            self.ansible_key.follow(self.bao)
 
     def count_failure(self, leaf: str) -> None:
         if leaf in self.failed_tonight:
@@ -521,6 +567,14 @@ class Night:
                 "Findings", tuple(f"`{f.leaf}`: {f.key}: {f.message}" for f in self.result.findings)
             ),
             cards.Section("Rotations", (*self.state_items(), *self.problems, *self.skipped)),
+            cards.Section(
+                "VMs left up",
+                tuple(
+                    f"`{vm}`: a rotation started it and could not shut it down on "
+                    f"{left.since.date()}; every nightly run tries again: {left.why}"
+                    for vm, left in sorted(self.left_up.items())
+                ),
+            ),
             cards.Section(
                 "Manual rotations due",
                 tuple(manual_line(leaf, k, self.today) for leaf, k in sorted(self.manual.items())),

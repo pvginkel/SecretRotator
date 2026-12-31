@@ -27,7 +27,8 @@ from secret_rotator.staging import (
     flights,
     staging_leaf,
 )
-from secret_rotator.state import LeafState, State
+from secret_rotator.state import VM_PREFIX, LeafState, LeftUp, State
+from secret_rotator.state import read as read_state
 
 NOW = datetime.datetime(2026, 10, 5, 4, 30, tzinfo=datetime.UTC)
 LEAF = "eso/prd/app/prd/token"  # random, key token, copied to iac/copy#token
@@ -82,6 +83,19 @@ def put_state(bao, leaf, **fields):
         fields["stamps"] = current.stamps | fields["stamps"]
     entry = bao.leaves.setdefault(STATE_LEAF, {"data": {}, "meta": {}})
     entry["data"] = entry["data"] | {leaf: dataclasses.replace(current, **fields).dump()}
+
+
+def left_up_of(bao):
+    """The records in the fake of the VMs left up, by VM."""
+    return read_state(client(bao)).vms
+
+
+def put_left_up(bao, vm, since=NOW, why="shutdown failed: refused"):
+    """The record in the fake of a VM an earlier plan started and could not shut down."""
+    left = LeftUp(since, why)
+    entry = bao.leaves.setdefault(STATE_LEAF, {"data": {}, "meta": {}})
+    entry["data"] = entry["data"] | {VM_PREFIX + vm: left.dump()}
+    return left
 
 
 def flight_of(bao, leaf):

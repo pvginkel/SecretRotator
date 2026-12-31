@@ -21,7 +21,7 @@ from fake_telegram import CHAT, FakeTelegram
 from fake_telegram import TOKEN as BOT
 from fake_youtrack import TAG, FakeYouTrack
 from fixtures import COMPLIANT, edit, fields_of
-from plans import COPY, LEAF, client, fake_of, put_state, state_of
+from plans import COPY, LEAF, client, fake_of, left_up_of, put_left_up, put_state, state_of
 from test_kinds import ACTIVATE_NONE, WIFI, store_of
 from test_nightly import TRELLO, WEBHOOK
 from test_nightly import world as nightly_world
@@ -274,6 +274,14 @@ class TestStamp:
         state = state_of(bao, LEAF)
         assert state.stamps == {"token": "2026-10-01"}
         assert (state.status, state.last_error) == ("failed", "e")
+
+    def test_it_keeps_the_record_of_a_vm_left_up(self):
+        bao = fake_of(store_of(**ACTIVATE_NONE))
+        left = put_left_up(bao, "srvk8sdev")
+        assert self.stamp(bao, LEAF, "token", "--rotated-at", "2026-10-01")[0] == 0
+        assert left_up_of(bao) == {"srvk8sdev": left}
+        assert self.cluster.pushes() == ["state"]
+        assert "srvk8sdev" not in str(self.cluster.pushgateway.groups)
 
     def test_a_leaf_or_a_key_the_store_does_not_hold_is_an_error_and_writes_nothing(self):
         bao = fake_of(store_of(**ACTIVATE_NONE))

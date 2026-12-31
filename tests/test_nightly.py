@@ -1,7 +1,8 @@
 """The nightly run, `secret-rotator run` without a path (design §8), against doubles of OpenBao,
 the cluster, YouTrack and Telegram: the lock, the dry run, the due set oldest first under the cap
 and kinds_enabled, admission and the manual warnings, the health gate, a failed plan rolled back by
-the run and the backoff after three nights, and the standing card."""
+the run and the backoff after three nights, a VM a rotation left up tried again after the plans, and
+the standing card."""
 
 import datetime
 import functools
@@ -12,6 +13,7 @@ import pytest
 from fake_cluster import ROTATOR, FakeCluster, token_in, token_secret
 from fake_hub import HUB, FakeHub
 from fake_openbao import ROLE_ID, SECRET_ID, TOKEN
+from fake_pve import FakePve, FakeVm
 from fake_telegram import CHAT, FakeTelegram
 from fake_telegram import TOKEN as BOT
 from fake_youtrack import TAG, FakeYouTrack
@@ -26,19 +28,24 @@ from plans import (
     Tool,
     fake,
     flight_of,
+    left_up_of,
+    put_left_up,
     put_state,
     state_of,
 )
 from test_kinds import KINDS
 
 from secret_rotator import card, nightly
+from secret_rotator.ansiblekey import AnsibleKey
 from secret_rotator.cluster import Cluster
-from secret_rotator.contract import LOCK_LEAF
+from secret_rotator.contract import LOCK_LEAF, STATE_LEAF
 from secret_rotator.kinds.youtrack_token import YouTrackToken
 from secret_rotator.kinds.youtrack_token.steps import COUNTERPART
 from secret_rotator.openbao import OpenBao
+from secret_rotator.state import LeftUp
 from secret_rotator.switches import Switches
 from secret_rotator.telegram import Telegram
+from secret_rotator.vmsteps import DEV_VM, Pve
 from secret_rotator.youtrack import YouTrack
 
 TODAY = NOW.date()
@@ -87,6 +94,7 @@ class Night:
         self.telegram = FakeTelegram()
         self.kinds = kinds
         self.opener = opener or self.bao
+        self.pve = self.ansible_key = None
         self.lines = []
         # A step that runs again writes another mark on its target only with another time.
         self.ticks = itertools.count()
@@ -111,6 +119,8 @@ class Night:
             out=self.lines.append,
             holder="run on srviac, pid 7",
             now=lambda: now + datetime.timedelta(microseconds=next(self.ticks)),
+            pve=self.pve,
+            ansible_key=self.ansible_key,
         )
 
     def card_client(self, token):
@@ -479,6 +489,220 @@ class TestFailure:
             "jenkins-credential:app-token: rotation_token names the credential too, and it takes "
             "one value"
         ) in night.card()["description"]
+
+
+class TestAVmLeftUp:
+    """srvk8sdev, started by a plan that could not shut it down: its record stands since NOW."""
+
+    REFUSED = (
+        "qm shutdown 919 --timeout 300 --forceStop 1 on pve exited 255: shutdown failed: refused"
+    )
+    ITEM = (
+        f"`{DEV_VM}`: a rotation started it and could not shut it down on 2026-10-05; every "
+        f"nightly run tries again: "
+    )
+    KEY_LEAF = "iac/ansible-ssh-key"
+
+    def left_up(self, *, bao=None, status="running", refused=(), kinds=KINDS):
+        """A night of an estate with srvk8sdev on pve, by default left up since NOW, and nothing
+        due."""
+        night = Night(bao or world(due=()), kinds=kinds)
+        if bao is None:
+            put_left_up(night.bao, DEV_VM, why=self.REFUSED)
+        self.now = NOW
+        self.vm = FakeVm(DEV_VM, 919, "pve", status)
+        self.cluster = FakePve([self.vm], refused=set(refused), now=lambda: self.now)
+        night.pve = Pve(self.cluster, sleep=lambda seconds: None)
+        return night
+
+    def night_of(self, night, days=1, **switches):
+        self.now = NOW + days * DAY
+        return night(now=self.now, **switches)
+
+    def item(self, night):
+        """The items of the open card's section on the VMs left up."""
+        section = night.card()["description"].split("### VMs left up\n")[1]
+        return section.split("\n\n")[0].splitlines()
+
+    def test_it_is_shut_down_under_the_lock_and_its_record_goes(self):
+        night = self.left_up()
+        locks = []
+        self.vm.stopped = lambda: locks.append(dict(night.bao.data(LOCK_LEAF)))
+        assert self.night_of(night) == 0
+        assert self.vm.status == "stopped" and left_up_of(night.bao) == {}
+        (held,) = locks
+        assert (held["holder"], held["plan"]) == (
+            "run on srviac, pid 7",
+            f"shutdown of {DEV_VM}",
+        )
+        assert night.bao.data(LOCK_LEAF) == {}
+        assert f"    {DEV_VM} shut down on pve" in night.lines
+        assert night.youtrack.writes() == [] and night.telegram.messages == []
+        calls, writes = len(self.cluster.calls), len(night.bao.writes())
+        self.night_of(night, 2)
+        assert (len(self.cluster.calls), len(night.bao.writes())) == (calls, writes)
+
+    def test_it_logs_in_with_the_key_the_leaf_holds_then(self, tmp_path):
+        night = self.left_up()
+        night.bao.leaves[self.KEY_LEAF] = {
+            "data": {"private": "SECRET-now"},
+            "meta": annotated({"private": {"kind": "none"}}),
+        }
+        night.ansible_key = AnsibleKey(tmp_path / "login", tmp_path / "copy")
+        night.ansible_key.login.write_text("SECRET-before")
+        logins, run = [], self.cluster.run
+
+        def logged(host, remote, stdin):
+            logins.append(night.ansible_key.login.read_text())
+            return run(host, remote, stdin)
+
+        self.cluster.run = logged
+        self.night_of(night)
+        assert set(logins) == {"SECRET-now"} and self.vm.status == "stopped"
+
+    def test_still_up_it_is_on_the_card_the_same_every_night_until_a_run_shuts_it_down(self):
+        night = self.left_up(refused={"shutdown"})
+        assert self.night_of(night) == 0
+        assert self.item(night) == [f"- {self.ITEM}{self.REFUSED}"]
+        assert left_up_of(night.bao) == {DEV_VM: LeftUp(NOW, self.REFUSED)}
+        assert night.telegram.messages == []
+        writes = len(night.youtrack.writes())
+        self.night_of(night, 2)
+        assert len(night.youtrack.writes()) == writes and night.card()["comments"] == []
+        self.cluster.down = {"pve", "pve1", "pve2"}
+        self.night_of(night, 3)
+        (item,) = self.item(night)
+        assert item.startswith(f"- {self.ITEM}no PVE node lists the cluster's VMs: on pve it ")
+        self.cluster.down, self.cluster.refused = set(), set()
+        self.night_of(night, 4)
+        assert "VMs left up" not in night.card()["description"]
+        assert night.card()["comments"][-1].startswith("2026-10-09: 0 new, 1 resolved.")
+        assert night.telegram.messages == []
+
+    def test_one_tonight_s_plan_leaves_up_is_tried_after_the_plans_and_on_tonight_s_card(self):
+        step = Tool("on-vm", Journal())
+        step.vms = (DEV_VM,)
+        night = self.left_up(
+            bao=world(due=(LEAF,)),
+            status="stopped",
+            refused={"shutdown"},
+            kinds={"random": RandomLike(step)},
+        )
+        assert night() == 0
+        assert self.cluster.commands() == [("pve", "start"), *[("pve", "shutdown")] * 2]
+        assert flight_of(night.bao, LEAF) is None and "Rotated 1:" in night.telegram.messages[0]
+        assert left_up_of(night.bao)[DEV_VM].since == NOW
+        assert self.item(night) == [f"- {self.ITEM}{self.REFUSED}"]
+
+    def test_one_somebody_else_started_again_is_left_running_and_off_the_card(self):
+        night = self.left_up()
+        self.vm.since = NOW + DAY / 2
+        self.night_of(night)
+        assert self.vm.status == "running" and self.cluster.commands() == []
+        assert left_up_of(night.bao) == {} and night.youtrack.writes() == []
+        assert f"    {DEV_VM} was started again by somebody else: left running" in night.lines
+
+    @pytest.mark.parametrize(
+        ("status", "listed", "line"),
+        [
+            ("stopped", True, f"{DEV_VM} is stopped already"),
+            ("running", False, f"{DEV_VM} does not exist"),
+        ],
+    )
+    def test_one_stopped_or_gone_loses_its_record(self, status, listed, line):
+        night = self.left_up(status=status)
+        self.cluster.vms = [self.vm] if listed else []
+        self.night_of(night)
+        assert left_up_of(night.bao) == {} and f"    {line}" in night.lines
+        assert self.cluster.commands() == [] and night.youtrack.writes() == []
+
+    def test_one_on_an_offline_node_keeps_its_record(self):
+        night = self.left_up()
+        self.cluster.offline = {"pve"}
+        self.night_of(night)
+        (left,) = left_up_of(night.bao).values()
+        assert left.since == NOW
+        assert left.why.startswith(f"the PVE cluster does not show whether {DEV_VM} exists: ")
+        assert self.item(night) == [f"- {self.ITEM}{left.why}"]
+
+    def test_a_dry_run_lists_it_and_shuts_nothing_down(self):
+        night = self.left_up()
+        assert self.night_of(night, dry_run=True) == 0
+        assert self.cluster.calls == [] and night.bao.writes() == []
+        assert night.lines.count("    not shut down: a dry run") == 1
+        assert self.item(night) == [f"- {self.ITEM}{self.REFUSED}"]
+
+    def test_while_somebody_else_holds_the_lock_it_waits_for_the_next_night(self):
+        bao = world(due=())
+        put_left_up(bao, DEV_VM, why=self.REFUSED)
+        night = self.left_up(bao=bao)
+
+        def taken_since_the_night_began(req):
+            if req.full_url.endswith("/kv/metadata/shared/wifi"):
+                bao.leaves[LOCK_LEAF] = {
+                    "data": {"holder": "run a/b", "since": "now", "plan": "manual plan of a/b"},
+                    "meta": {},
+                }
+            return bao(req)
+
+        night.opener = taken_since_the_night_began
+        assert self.night_of(night) == 0
+        assert self.cluster.calls == [] and set(left_up_of(bao)) == {DEV_VM}
+        assert (
+            "    not shut down: the lock is held: run a/b holds it since now for the manual plan "
+            "of a/b"
+        ) in night.lines
+        assert self.item(night) == [f"- {self.ITEM}{self.REFUSED}"]
+        assert night.telegram.messages == []
+
+    @pytest.mark.parametrize(
+        "broken",
+        ["the first read", "the lock's take", "its release", "the read under it", "a bug"],
+    )
+    def test_a_try_that_goes_wrong_stops_neither_the_card_the_digest_nor_the_metrics(self, broken):
+        bao = world(due=(LEAF,))
+        bao.leaves[STRAY] = {"data": {"x": "SECRET-stray"}, "meta": dict(NOT_ANNOTATED)}
+        put_left_up(bao, DEV_VM, why=self.REFUSED)
+        night = self.left_up(bao=bao, refused={"shutdown"})
+        trying, run = [], self.cluster.run
+
+        def opener(req):
+            """The night's plan takes the lock and releases it and its leaf's state is read, then
+            the try reads the records and takes the lock."""
+            lock = f"kv/data/{LOCK_LEAF}"
+            asked = [r[:2] for r in bao.requests]
+            writes = asked.count(("POST", lock))
+            last = max((n for n, r in enumerate(asked) if r == ("POST", lock)), default=0)
+            read = ("GET", f"kv/data/{STATE_LEAF}") in asked[last:]
+            if writes == 2 and read and broken == "the first read":
+                bao.refuse["GET", f"kv/data/{STATE_LEAF}"] = 403
+            if writes == 2 and broken == "the lock's take":
+                bao.refuse["POST", lock] = 403
+            if writes == 3 and broken == "the read under it":
+                bao.refuse["GET", f"kv/data/{STATE_LEAF}"] = 403
+            return bao(req)
+
+        def answered(host, remote, stdin):
+            trying.append(remote)
+            if broken == "its release":
+                bao.refuse["POST", f"kv/data/{LOCK_LEAF}"] = 403
+            if broken == "a bug":
+                raise RuntimeError("a bug")
+            return run(host, remote, stdin)
+
+        night.opener, self.cluster.run = opener, answered
+        assert self.night_of(night) == 0
+        assert bool(trying) is (broken in ("its release", "a bug"))
+        (digest,) = night.telegram.messages
+        assert "Rotated 1:" in digest
+        description = night.card()["description"]
+        assert f"- `{STRAY}`: rotation_x: missing" in description
+        why = "RuntimeError: a bug" if broken == "a bug" else self.REFUSED
+        assert self.item(night) == [f"- {self.ITEM}{why}"]
+        unread = broken in ("the first read", "the read under it")
+        pushed = {"audit", "nightly"} | (set() if unread else {"state"})
+        assert set(night.cluster.pushgateway.groups) == pushed
+        assert night.cluster.pushgateway.value("nightly", "secret_rotator_run_success") == 1
 
 
 class TestTheStandingCard:

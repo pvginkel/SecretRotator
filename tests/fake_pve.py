@@ -5,14 +5,19 @@
 hooks are what its start and its shutdown do to what runs in it; its agent, the guest agent, answers
 a ping while the VM runs, and runs a command with its stdin and answers (exit code, stdout, stderr),
 or None for a command that does not finish; the default one is given no command. A VM whose agent
-is None has no guest agent running."""
+is None has no guest agent running. The list is as PVE 8.4.1 gives it: a VM's uptime in seconds, 0
+unless it runs, and the VMs of a node offline for some minutes without a name, a status or
+statistics (/usr/share/perl5/PVE/API2Tools.pm on pve1, read 2026-12-31)."""
 
+import datetime
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from secret_rotator.ansiblesteps import Ran
 from secret_rotator.vmsteps import PVE_BOUND, RESOURCES
+
+NOW = datetime.datetime(2026, 10, 5, 4, 30, tzinfo=datetime.UTC)  # plans.NOW
 
 
 def no_command(command, stdin):
@@ -28,6 +33,7 @@ class FakeVm:
     started: Callable[[], None] = lambda: None
     stopped: Callable[[], None] = lambda: None
     agent: Callable[[tuple[str, ...], str], tuple[int, str, str] | None] | None = no_command
+    since: datetime.datetime = NOW - datetime.timedelta(days=30)  # when it was last started
 
 
 @dataclass
@@ -36,32 +42,22 @@ class FakePve:
     bound: int = PVE_BOUND
     calls: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)  # (node, remote)
     down: set[str] = field(default_factory=set)  # nodes ssh does not reach
+    offline: set[str] = field(default_factory=set)  # nodes down for more than 5 minutes
     refused: set[str] = field(default_factory=set)  # qm commands that fail: "start", "shutdown"
+    now: Callable[[], datetime.datetime] = lambda: NOW  # paces the uptimes
     stdins: list[str] = field(default_factory=list)  # each call's stdin, in order
 
     def run(self, host, remote, stdin):
         remote = tuple(remote)
         self.calls.append((host, remote))
         self.stdins.append(stdin)
-        if host in self.down:
+        if host in self.down | self.offline:
             return Ran(255, f"ssh: connect to host {host} port 22: No route to host\n")
         if remote[:4] == ("sudo", "-n", "qm", "guest"):
             return self.guest(host, remote[4:], stdin)
         assert stdin == "", stdin
         if remote == RESOURCES:
-            listed = [
-                {
-                    "id": f"qemu/{vm.vmid}",
-                    "type": "qemu",
-                    "vmid": vm.vmid,
-                    "name": vm.name,
-                    "node": vm.node,
-                    "status": vm.status,
-                    "template": 0,
-                }
-                for vm in self.vms
-            ]
-            return Ran(0, json.dumps(listed))
+            return Ran(0, json.dumps([self.listed(vm) for vm in self.vms]))
         sudo, qm, verb, vmid, *rest = remote[:2], *remote[2:]
         assert (sudo, qm) == (("sudo", "-n"), "qm"), remote
         (vm,) = [vm for vm in self.vms if str(vm.vmid) == vmid]
@@ -74,12 +70,20 @@ class FakePve:
             if vm.status == "running":
                 return Ran(255, f"VM {vmid} already running\n")
             vm.status = "running"
+            vm.since = self.now()
             vm.started()
             return Ran(0, "")
         assert verb == "shutdown" and rest == ["--timeout", "300", "--forceStop", "1"], remote
         vm.status = "stopped"
         vm.stopped()
         return Ran(0, "")
+
+    def listed(self, vm):
+        entry = {"id": f"qemu/{vm.vmid}", "type": "qemu", "vmid": vm.vmid, "node": vm.node}
+        if vm.node in self.offline:
+            return entry | {"status": "unknown"}
+        up = (self.now() - vm.since).total_seconds() if vm.status == "running" else 0
+        return entry | {"name": vm.name, "status": vm.status, "uptime": int(up), "template": 0}
 
     def guest(self, host, args, stdin):
         """qm's answer to a guest ping or a guest exec on a node: a ping's as qm on pve answered

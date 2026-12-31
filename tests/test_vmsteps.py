@@ -7,9 +7,13 @@ run, a resume, a Retry or a rollback, and shuts it down when the run or abort en
 outcome, if and only if the plan started it, also when an earlier process did; an unattended run
 keeps it up for the rollback that follows a failure; a VM that does not answer skips an unattended
 run and fails an attended one; PVE refusing the start fails the plan before anything changes; a
-shutdown fails nothing; a dry run starts nothing."""
+shutdown fails nothing; a dry run starts nothing. A VM that could not be shut down has a record in
+the run state, whatever the outcome, by which the next plan with a step on it shuts it down, unless
+it is down or somebody else has started it again; a VM PVE lists without its name, as one on an
+offline node, is not absent."""
 
 import dataclasses
+import datetime
 
 import pytest
 from fake_pve import FakePve, FakeVm, no_command
@@ -25,19 +29,23 @@ from plans import (
     client,
     fake,
     flight_of,
+    left_up_of,
     lock,
     put_flight,
+    put_left_up,
     run_state,
     state_of,
 )
 
 from secret_rotator.audit import audit
+from secret_rotator.contract import STATE_LEAF
 from secret_rotator.executor import Abandon, Executor, Outcome
-from secret_rotator.model import Action, Finished, Progress, Skipped
+from secret_rotator.model import Action, Finished, Progress, Skipped, StepFailed
+from secret_rotator.openbao import OpenBaoError
 from secret_rotator.plan import StepFactory, build, target
 from secret_rotator.sshsteps import Ssh
 from secret_rotator.staging import NOT_LANDED, staging_leaf
-from secret_rotator.state import LeafState
+from secret_rotator.state import LeafState, LeftUp
 from secret_rotator.vmsteps import (
     ABSENT,
     DEV_VM,
@@ -61,6 +69,12 @@ NO_AGENT = (
     "QEMU guest agent is not running"
 )
 SCRATCH = "wrkscratchk8s1"
+REFUSED = "qm shutdown 919 --timeout 300 --forceStop 1 on pve exited 255: shutdown failed: refused"
+NOT_SHOWN = (
+    f"the PVE cluster does not show whether {DEV_VM} exists: it lists the VMs on pve without their "
+    f"names, as those of an offline node"
+)
+DAY = datetime.timedelta(days=1)
 
 
 class Clock:
@@ -150,7 +164,8 @@ class World:
             stopped=self.stopped,
             agent=no_command if agent_lag == 0 else None,
         )
-        self.fake = FakePve([self.vm])
+        self.now = NOW  # the date the rotator and the VMs' uptimes go by
+        self.fake = FakePve([self.vm], now=lambda: self.now)
         self.pve = Pve(self.fake, sleep=self.clock.sleep, clock=self.clock.clock)
         self.journal = Journal()
 
@@ -172,7 +187,7 @@ class World:
         leaf = target(LEAF, "random", ["token"], audit(compliant_store()))
         return build(RandomLike(*extra), leaf, pve=self.pve)
 
-    def executor(self, plan, *answers, dry_run=False):
+    def executor(self, plan, *answers, dry_run=False, ansible_key=None):
         self.recorder = Recorder(*answers)
         return Executor(
             client(self.bao),
@@ -181,7 +196,8 @@ class World:
             lock(self.bao),
             state=run_state(self.bao),
             dry_run=dry_run,
-            clock=lambda: NOW,
+            clock=lambda: self.now,
+            ansible_key=ansible_key,
         )
 
     def commands(self):
@@ -381,10 +397,7 @@ class TestWhateverTheOutcome:
         world.fake.refused = {"shutdown"}
         executor = world.executor(world.plan(world.on("a")))
         assert executor.run() is Outcome.DONE
-        assert executor.settled == [
-            f"{DEV_VM} is not shut down: qm shutdown 919 --timeout 300 --forceStop 1 on pve "
-            f"exited 255: shutdown failed: refused"
-        ]
+        assert executor.settled == [f"{DEV_VM} is not shut down: {REFUSED}"]
         assert state_of(world.bao, LEAF).stamps == {"token": "2026-10-05"}
         assert flight_of(world.bao, LEAF) is None
 
@@ -572,3 +585,293 @@ class TestAStepOnTwoVms:
         assert world.executor(world.plan(where)).run(unattended=True) is Outcome.DONE
         assert where.seen == [("run", (ABSENT, "pve/919"), ("running",))]
         assert world.commands() == []
+
+
+class Key:
+    """The rotator's Ansible key files, whose leaf cannot be read from the fails_from'th time on."""
+
+    def __init__(self, fails_from=None):
+        self.fails_from = fails_from
+        self.follows = 0
+
+    def follow(self, bao):
+        self.follows += 1
+        if self.fails_from is not None and self.follows >= self.fails_from:
+            raise OpenBaoError("iac/ansible-ssh-key#private cannot be read", 404)
+
+
+class TestAVmLeftUp:
+    def left_up(self):
+        """A world whose last plan rotated the leaf and could not shut the VM down, a day ago."""
+        world = World()
+        world.fake.refused = {"shutdown"}
+        assert world.executor(world.plan(world.on("a"))).run() is Outcome.DONE
+        assert world.vm.status == "running" and set(left_up_of(world.bao)) == {DEV_VM}
+        world.fake.refused = set()
+        world.fake.calls.clear()
+        world.now += DAY
+        return world
+
+    @pytest.mark.parametrize(
+        ("steps", "how", "outcome", "in_flight"),
+        [
+            (lambda w: [w.on("a")], "run", Outcome.DONE, False),
+            (lambda w: [w.on("a")], "skip", Outcome.SKIPPED, False),
+            (lambda w: [w.on("a", fail=1)], "run", Outcome.FAILED, True),
+            (lambda w: [w.on("a"), Confirm("c")], "run", Outcome.EXITED, True),
+            (lambda w: [w.on("a", fail=1)], "abort", Outcome.ROLLED_BACK, False),
+            (lambda w: [w.on("a", fail=1, undo_fail=1)], "abort", Outcome.ROLLBACK_FAILED, True),
+        ],
+        ids=lambda value: str(value) if isinstance(value, Outcome) else "",
+    )
+    def test_whatever_the_outcome_a_record_of_it_stands_in_the_run_state(
+        self, steps, how, outcome, in_flight
+    ):
+        world = World(boots=how != "skip")
+        world.fake.refused = {"shutdown"}
+        executor = world.executor(world.plan(*steps(world)), Abandon.EXIT)
+        ended = executor.run(unattended=how != "run")
+        assert (executor.abort() if how == "abort" else ended) is outcome
+        assert world.vm.status == "running"
+        assert executor.settled == [f"{DEV_VM} is not shut down: {REFUSED}"]
+        assert left_up_of(world.bao) == {DEV_VM: LeftUp(NOW, REFUSED)}
+        assert (flight_of(world.bao, LEAF) is not None) is in_flight
+        if in_flight:
+            assert RECORD not in world.bao.data(STAGING)
+
+    def test_the_record_is_there_before_the_staging_leaf_is_destroyed(self):
+        world = World()
+        world.fake.refused = {"shutdown"}
+        world.executor(world.plan(world.on("a"))).run()
+        writes = [w for w in world.bao.writes() if w[1] != "kv/data/rotator/lock"]
+        assert writes[-1][:2] == ("DELETE", f"kv/metadata/{STAGING}")
+        assert [RECORD in w[3]["data"] for w in writes[-3:-1] if w[1] == f"kv/data/{STAGING}"] == [
+            False
+        ]
+        assert f"vm:{DEV_VM}" in writes[-3][3]["data"] and writes[-3][1] == f"kv/data/{STATE_LEAF}"
+
+    def test_the_next_plan_with_a_step_on_it_shuts_it_down_at_its_end_and_the_record_goes(self):
+        world = self.left_up()
+        put_left_up(world.bao, SCRATCH)
+        executor = world.executor(world.plan(world.on("a")))
+        assert executor.run() is Outcome.DONE
+        assert world.commands() == [("pve", "shutdown")] and world.vm.status == "stopped"
+        assert executor.settled == [f"{DEV_VM} shut down on pve"]
+        (finished,) = [
+            e for e in world.recorder.events if e.step.id == START and isinstance(e, Finished)
+        ]
+        assert finished.detail == (
+            f"{DEV_VM} runs on pve: left up by an earlier plan, it is shut down after this one"
+        )
+        assert set(left_up_of(world.bao)) == {SCRATCH}  # no VM of this plan
+
+    def test_a_plan_with_no_step_on_it_leaves_it_and_its_record(self):
+        world = self.left_up()
+        assert world.executor(world.plan(Tool("t", world.journal))).run() is Outcome.DONE
+        assert world.fake.calls == [] and set(left_up_of(world.bao)) == {DEV_VM}
+        assert state_of(world.bao, LEAF).stamps == {"token": "2026-10-06"}
+
+    def test_a_retry_of_the_plan_that_left_it_up_shuts_it_down(self):
+        world = World()
+        world.fake.refused = {"shutdown"}
+        executor = world.executor(world.plan(world.on("a", fail=1)))
+        assert executor.run() is Outcome.FAILED
+        world.fake.refused = set()
+        assert executor.run() is Outcome.DONE
+        assert world.vm.status == "stopped" and left_up_of(world.bao) == {}
+
+    def test_unattended_it_stays_up_for_the_rollback_that_follows_a_failure(self):
+        world = self.left_up()
+        executor = world.executor(world.plan(world.on("a"), Tool("b", world.journal, fail=1)))
+        assert executor.run(unattended=True) is Outcome.FAILED
+        assert world.commands() == [] and executor.settled == []
+        assert executor.abort() is Outcome.ROLLED_BACK
+        assert world.commands() == [("pve", "shutdown")] and left_up_of(world.bao) == {}
+
+    def test_left_up_again_the_record_keeps_when_it_first_was_and_says_why_it_is_now(self):
+        world = self.left_up()
+        world.fake.refused = {"shutdown"}
+        world.executor(world.plan(world.on("a"))).run()
+        assert left_up_of(world.bao) == {DEV_VM: LeftUp(NOW, REFUSED)}
+        plan = world.plan(Tool("t", world.journal, fail=1), world.on("a"))
+        world.fake.down = set(PVE_NODES)
+        assert world.executor(plan).run() is Outcome.FAILED
+        (left,) = left_up_of(world.bao).values()
+        assert left.since == NOW and left.why.startswith("no PVE node lists the cluster's VMs: ")
+
+    def test_one_somebody_else_started_again_is_left_running_and_the_record_goes(self):
+        world = self.left_up()
+        world.vm.since = NOW + DAY / 2
+        executor = world.executor(world.plan(world.on("a")))
+        assert executor.run() is Outcome.DONE
+        assert world.commands() == [] and world.vm.status == "running"
+        assert executor.settled == [f"{DEV_VM} was started again by somebody else: left running"]
+        details = [e.detail for e in world.recorder.events if isinstance(e, Finished)]
+        assert details[0] == f"{DEV_VM} runs on pve: left running"
+        assert left_up_of(world.bao) == {}
+
+    @pytest.mark.parametrize(("lag", "ours"), [(50, True), (70, False)])
+    def test_an_uptime_pve_read_a_minute_ago_is_no_start_since(self, lag, ours):
+        world = self.left_up()
+        world.vm.since = NOW + datetime.timedelta(seconds=lag)
+        world.executor(world.plan(world.on("a"))).run()
+        assert (world.vm.status == "stopped") is ours
+        assert left_up_of(world.bao) == {}
+
+    def test_one_found_stopped_is_started_for_the_plan_and_left_up_anew(self):
+        world = self.left_up()
+        world.vm.status = "stopped"
+        world.answering = False
+        world.fake.refused = {"shutdown"}
+        world.executor(world.plan(world.on("a"))).run()
+        assert world.commands() == [("pve", "start"), ("pve", "shutdown")]
+        assert left_up_of(world.bao) == {DEV_VM: LeftUp(NOW + DAY, REFUSED)}
+        world.now += DAY
+        world.fake.refused = set()
+        world.executor(world.plan(world.on("a"))).run()
+        assert world.vm.status == "stopped" and left_up_of(world.bao) == {}
+
+    @pytest.mark.parametrize("gone", [True, False])
+    def test_one_that_is_gone_or_stopped_at_the_end_loses_its_record(self, gone):
+        world = self.left_up()
+        world.vm.status = "stopped"
+        world.fake.vms = [] if gone else [world.vm]
+        plan = world.plan(Tool("t", world.journal, fail=1), world.on("a"))
+        put_flight(world.bao, "random", LEAF, ["token"], "t")
+        executor = world.executor(plan)
+        assert executor.run() is Outcome.FAILED
+        assert executor.settled == [
+            f"{DEV_VM} does not exist" if gone else f"{DEV_VM} is stopped already"
+        ]
+        assert left_up_of(world.bao) == {} and world.commands() == []
+
+
+class TestWhatGoesWrongWithAShutdown:
+    """Each is a line of the run, whose plan ends as it would have."""
+
+    def ends(self, world, rolls_back, *, before_the_end=lambda: None, key=None):
+        """Runs a plan to its stamp, or to its rollback's last undo; before_the_end comes as its
+        last step or undo runs."""
+        executor = world.executor(world.plan(world.on("a", fail=int(rolls_back))), ansible_key=key)
+        event = world.recorder.event
+
+        def watched(e):
+            last = ("kv.write", Action.UNDO) if rolls_back else ("kv.stamp", Action.RUN)
+            if (e.step.id, getattr(e, "action", None)) == last:
+                before_the_end()
+            event(e)
+
+        world.recorder.event = watched
+        ran = executor.run(unattended=rolls_back)
+        outcome = executor.abort() if rolls_back else ran
+        assert outcome is (Outcome.ROLLED_BACK if rolls_back else Outcome.DONE)
+        assert flight_of(world.bao, LEAF) is None
+        assert state_of(world.bao, LEAF).status == ("failed" if rolls_back else "ok")
+        return executor
+
+    @pytest.mark.parametrize("rolls_back", [False, True])
+    def test_no_pve_node_answers(self, rolls_back):
+        world = World()
+        executor = self.ends(
+            world, rolls_back, before_the_end=lambda: world.fake.down.update(PVE_NODES)
+        )
+        (line,) = executor.settled
+        assert line.startswith(f"{DEV_VM} is not shut down: no PVE node lists the cluster's VMs: ")
+        assert line.endswith(left_up_of(world.bao)[DEV_VM].why)
+
+    @pytest.mark.parametrize("rolls_back", [False, True])
+    def test_the_login_key_cannot_be_read(self, rolls_back):
+        counted = Key()
+        self.ends(World(), rolls_back, key=counted)
+        world = World()
+        executor = self.ends(world, rolls_back, key=Key(fails_from=counted.follows))
+        why = "iac/ansible-ssh-key#private cannot be read"
+        assert executor.settled == [f"{DEV_VM} is not shut down: {why}"]
+        assert left_up_of(world.bao) == {DEV_VM: LeftUp(NOW, why)}
+        assert world.vm.status == "running" and world.commands() == [("pve", "start")]
+
+    @pytest.mark.parametrize("rolls_back", [False, True])
+    def test_its_node_is_offline_and_pve_lists_the_vm_without_its_name(self, rolls_back):
+        world = World()
+        executor = self.ends(
+            world, rolls_back, before_the_end=lambda: world.fake.offline.add("pve")
+        )
+        assert executor.settled == [f"{DEV_VM} is not shut down: {NOT_SHOWN}"]
+        assert left_up_of(world.bao) == {DEV_VM: LeftUp(NOW, NOT_SHOWN)}
+
+    def refuse_at_the_shutdown(self, world, path):
+        """OpenBao refuses the writes of the leaf once PVE is asked to shut the VM down."""
+        run = world.fake.run
+
+        def refusing(host, remote, stdin):
+            if "shutdown" in remote:
+                world.bao.refuse["POST", f"kv/data/{path}"] = 403
+            return run(host, remote, stdin)
+
+        world.fake.run = refusing
+
+    @pytest.mark.parametrize("rolls_back", [False, True])
+    def test_the_record_s_write_is_refused(self, rolls_back):
+        world = World()
+        world.fake.refused = {"shutdown"}
+        self.refuse_at_the_shutdown(world, STATE_LEAF)
+        executor = self.ends(world, rolls_back)
+        (line,) = executor.settled
+        assert line == (
+            f"{DEV_VM} is not shut down: {REFUSED}. That is not recorded in the run state: POST "
+            f"kv/data/{STATE_LEAF}: HTTP 403: 1 error occurred: * permission denied"
+        )
+        assert left_up_of(world.bao) == {}
+
+    def test_the_record_s_write_is_refused_and_the_plan_stays_in_flight_with_its_own(self):
+        world = World()
+        world.fake.refused = {"shutdown"}
+        self.refuse_at_the_shutdown(world, STATE_LEAF)
+        executor = world.executor(world.plan(world.on("a", fail=1)))
+        assert executor.run() is Outcome.FAILED
+        assert world.bao.data(STAGING)[RECORD] == "pve"
+        world.fake.refused = set()
+        del world.fake.run
+        world.bao.refuse.clear()
+        assert executor.run() is Outcome.DONE
+        assert world.vm.status == "stopped"
+
+    @pytest.mark.parametrize("rolls_back", [False, True])
+    def test_a_record_that_cannot_be_dropped_stands_until_it_can(self, rolls_back):
+        world = World(running=True)
+        left = put_left_up(world.bao, DEV_VM)
+        self.refuse_at_the_shutdown(world, STATE_LEAF)
+        executor = self.ends(world, rolls_back)
+        (line,) = executor.settled
+        assert line.startswith(f"{DEV_VM} shut down on pve. That is not recorded in the run state:")
+        assert world.vm.status == "stopped" and left_up_of(world.bao) == {DEV_VM: left}
+
+    @pytest.mark.parametrize("rolls_back", [False, True])
+    def test_the_plan_s_own_record_of_the_start_cannot_be_dropped(self, rolls_back):
+        world = World()
+        self.refuse_at_the_shutdown(world, STAGING)
+        executor = self.ends(world, rolls_back)
+        shut, kept = executor.settled
+        assert shut == f"{DEV_VM} shut down on pve"
+        assert kept.startswith(f"{DEV_VM}: the plan's record of its start is not gone: POST ")
+
+
+class TestAVmOnAnOfflineNode:
+    def test_its_start_fails_the_plan_and_hands_no_step_an_absent_vm(self):
+        world = World()
+        world.fake.offline = {"pve"}
+        where = Where("w", world)
+        executor = world.executor(world.plan(where))
+        assert executor.run(unattended=True) is Outcome.FAILED
+        assert world.recorder.failures()[0].error == NOT_SHOWN
+        assert where.seen == [] and world.commands() == []
+        assert executor.abort() is Outcome.CANCELLED
+
+    def test_one_the_list_names_is_found_all_the_same(self):
+        world = World(running=True)
+        world.fake.vms += [FakeVm("srvceph1", 101, "pve1"), FakeVm("srvceph2", 102, "pve2")]
+        world.fake.offline = {"pve1", "pve2"}
+        found = world.pve.find(DEV_VM)
+        assert (found.node, found.vmid, found.status) == ("pve", 919, "running")
+        with pytest.raises(StepFailed, match=r"lists the VMs on pve1, pve2 without their names"):
+            world.pve.find(SCRATCH)
