@@ -7,7 +7,9 @@ store-keys.json maps each leaf to its data key names (no values): the value-blin
 § rotator/), jenkins/grafana-api, which the store holds once the operator stores Jenkins'
 Grafana token (slice 046), the two Notifications leaves, which the operator seeds at the
 platform's go-live (slice 065), and the Jenkins adapter's leaf, which the operator seeds at its
-go-live (slice 066). A leaf added to the seed is added there with its key names."""
+go-live (slice 066). A leaf added to the seed is added there with its key names. On 2026-12-31 it
+held every key name of the live mount but one: jenkins-mcp's leaf held `authorization`, which its
+`user` and `token` replace before the go-live."""
 
 import datetime
 import json
@@ -41,8 +43,19 @@ NTFY_AUTH = "eso/prd/notifications/prd/ntfy-auth"
 REGISTRATIONS = "eso/prd/notifications/prd/registrations"
 # rotator/terraform/<app>/<keeper>: its data key, its deploy repo and the app's directory in it
 # ("" for its root), the Secret Terraform writes in the Application's namespace, and the
-# Deployments that read it on prd. A Secret only CronJobs read has none.
+# Deployments that read it on prd. A Secret only CronJobs read has none, nor has a database's
+# read-only role's, whose password people's tools take from its copy in the KubeCoder prd catalog.
 TERRAFORM = {
+    "3dhouse-prd/db": ("password", "3DHouseDeploy", "", "3dhouse-db", ("3dhouse",)),
+    "3dhouse-prd/keycloak_client": (
+        "client_secret",
+        "3DHouseDeploy",
+        "",
+        "keycloak-client",
+        ("3dhouse",),
+    ),
+    "3dhouse-prd/readonly": ("password", "3DHouseDeploy", "", "3dhouse-db-readonly", ()),
+    "3dhouse-prd/s3": ("access_key", "3DHouseDeploy", "", "s3-credentials", ("3dhouse",)),
     "dnsmasq-prd/keycloak_client": (
         "client_secret",
         "DnsmasqDeploy",
@@ -114,6 +127,7 @@ TERRAFORM = {
         "keycloak-client-admin",
         ("iotsupport",),
     ),
+    "iot-prd/readonly": ("password", "IotDeploy", "", "iotsupport-db-readonly", ()),
     "iot-prd/s3": ("access_key", "IotDeploy", "", "s3-credentials", ("iotsupport",)),
     "keycloak-dev/db": ("password", "HomelabAppsDeploy", "keycloak", "keycloak-db", ("keycloak",)),
     "keycloak-prd/db": ("password", "HomelabAppsDeploy", "keycloak", "keycloak-db", ("keycloak",)),
@@ -152,6 +166,13 @@ TERRAFORM = {
         "postgres-backup-upload",
         (),
     ),
+    "recipe-import-prd/keycloak_client": (
+        "client_secret",
+        "RecipeImportDeploy",
+        "",
+        "keycloak-client",
+        ("recipe-import",),
+    ),
     "storage-prd/backup_reader": (
         "access_key",
         "HomelabAppsDeploy",
@@ -174,15 +195,41 @@ TERRAFORM = {
         ("zigbee-control",),
     ),
 }
+# The keys whose rotation would restart production's Pilot, or pilot-dev, markers apart.
+ON_HOLD = {
+    ("eso/prd/pilot/projects-token", "token", "random"),
+    ("eso/prd/pilot/prd/kubecoder", "token", "kubecoder-client"),
+    ("eso/prd/pilot/prd/sync", "token", "random"),
+    ("eso/prd/youtrack/prd/webhook-token", "token", "random"),
+    (CATALOG, "pilot-prd-db-readonly-password", "external"),
+    ("eso/prd/pilot/dev/kubecoder", "token", "external"),
+    ("eso/prd/pilot/dev/sync", "token", "random"),
+}
+# The markers at never, each with a phrase of its note: a read-only role's, whose copy in the
+# catalog the kind doesn't write, and pilot-dev's, which is in use day and night.
+HELD = {
+    "3dhouse-prd/readonly": "until the kind also writes the copy",
+    "iot-prd/readonly": "until the kind also writes the copy",
+    "pilot-dev/keycloak_client": "Until a time is set at which pilot-dev is quiet",
+    "pilot-dev/keycloak_client_projects": "Until a time is set at which pilot-dev is quiet",
+    "pilot-dev/keycloak_client_service": "Until a time is set at which pilot-dev is quiet",
+}
 # The markers' Applications the releases chart renders multi-source: upstream apps (ArgoCDDeploy
 # releases/values.yaml, an entry with `upstream:`).
 UPSTREAM = {"grafana-prd"}
 # The Deployments of the markers' namespaces as a snapshot of prd held them on 2026-10-10,
 # pgadmin-prd's, dnsmasq-prd's, electronics-inventory-prd's, fieldnotes-prd's, zigbee2mqtt-prd's
-# and iot-prd's on 2026-11-21, grafana-prd's on 2026-11-23, filexfer-prd's on 2026-12-21 and
-# pilot-dev's on 2026-12-30, with the Secrets each reads; the
-# CronJobs s3-mirror, youtrack-backup and postgres-backup read the other three markers' Secrets.
+# and iot-prd's on 2026-11-21, grafana-prd's on 2026-11-23, filexfer-prd's on 2026-12-21,
+# pilot-dev's on 2026-12-30 and 3dhouse-prd's and recipe-import-prd's on 2026-12-31, with the
+# Secrets each reads; the CronJobs s3-mirror, youtrack-backup and postgres-backup read three other
+# markers' Secrets, and nothing on prd reads the two read-only roles'.
 PRD = {
+    ("3dhouse-prd", "3dhouse"): (
+        "3dhouse-db",
+        "3dhouse-secret-key",
+        "keycloak-client",
+        "s3-credentials",
+    ),
     ("dnsmasq-prd", "dhcp"): (),
     ("dnsmasq-prd", "dhcp-app"): ("dnsmasq-dhcp-app", "keycloak-client"),
     ("dnsmasq-prd", "dnsmasq-management-api"): ("management-api-auth",),
@@ -249,6 +296,12 @@ PRD = {
         "pilot-core-secret-key",
     ),
     ("postgres-pas-prd", "postgres-pooler-rw"): (),
+    ("recipe-import-prd", "recipe-import"): (
+        "keycloak-client",
+        "recipe-import-openai",
+        "recipe-import-secret-key",
+        "recipe-import-trello",
+    ),
     ("storage-prd", "backup-server"): (),
     ("storage-prd", "storage"): (),
     ("youtrack-prd", "youtrack"): (),
@@ -364,16 +417,23 @@ def test_every_never_manual_and_external_key_carries_its_own_notes(entries):
 def test_a_note_the_catalog_gives_one_key_of_a_leaf_is_that_key_s_alone(entries):
     noted = {
         CATALOG: {
+            "3dhouse-prd-db-readonly-password",
             "ansible-vault-password",
             "argocd-token",
             "grafana-api-key",
+            "homeassistant-mcp-token",
+            "iotsupport-agent-client-secret",
+            "iotsupport-prd-db-readonly-password",
             "mosquitto-password",
             "openai-api-key",
+            "pilot-dev-test-password",
+            "pilot-prd-db-readonly-password",
             "ssh-key-homeassistant",
             "ssh-key-pve",
         },
         "iac/tf-backend": {"age_secret_key", "github_token"},
         "eso/prd/jenkins-mcp/prd/config": {"token"},
+        "eso/prd/recipe-import/prd/trello": {"api_key", "token"},
         "eso/prd/trello-mcp/prd/trello": {"api-key", "token"},
         "shared/samba/users": {"mvdbovenkamp"},
         "eso/prd/newsfilter/prd/telegram": {"bot-token"},
@@ -386,6 +446,8 @@ def test_a_note_the_catalog_gives_one_key_of_a_leaf_is_that_key_s_alone(entries)
             "mvdbovenkamp-hash",
             "bridge-hash",
             "bridge-token",
+            "operator-password",
+            "operator-hash",
         },
         REGISTRATIONS: {
             "kerstdiner-telegram-bot-token",
@@ -421,7 +483,13 @@ def test_the_bags_vault_passphrase_is_the_bootstrap_tier_external_and_activates_
     result = aud.audit(store)
     assert result.findings == []
     due = [s for s in aud.due_keys(store, result, datetime.date(2026, 10, 6)) if s.leaf == CATALOG]
-    assert {s.key for s in due if s.kind == "external"} == {"ansible-vault-password"}
+    assert {s.key for s in due if s.kind == "external"} == {
+        "3dhouse-prd-db-readonly-password",
+        "ansible-vault-password",
+        "iotsupport-agent-client-secret",
+        "iotsupport-prd-db-readonly-password",
+        "pilot-dev-test-password",
+    }
     assert {s.key for s in due if s.kind == "manual"} == {
         "argocd-token",
         "grafana-api-key",
@@ -432,8 +500,14 @@ def test_the_bags_vault_passphrase_is_the_bootstrap_tier_external_and_activates_
 
 
 def test_the_keys_rotated_outside_the_tool_are_external_at_365_days(entries):
-    # design R82, R161
-    want = {
+    # design R82, R161; and the keys of 2026-12-31, each renewed where it is made: in Keycloak, in
+    # KubeCoder's controller on dev, or by a Terraform whose Secret the catalog holds a copy of.
+    held = {(CATALOG, "pilot-prd-db-readonly-password"), ("eso/prd/pilot/dev/kubecoder", "token")}
+    want = held | {
+        (CATALOG, "3dhouse-prd-db-readonly-password"),
+        (CATALOG, "iotsupport-agent-client-secret"),
+        (CATALOG, "iotsupport-prd-db-readonly-password"),
+        (CATALOG, "pilot-dev-test-password"),
         *((f"rotator/bootstrap/{b}", b) for b in BOOTSTRAP),
         (CATALOG, "ansible-vault-password"),
         ("eso/prd/homeapps/extension-signing", "private-key"),
@@ -455,7 +529,12 @@ def test_the_keys_rotated_outside_the_tool_are_external_at_365_days(entries):
     }
     assert set(external) == want
     for at, fields in external.items():
-        assert (fields["interval"], fields["activate"], "args" in fields) == ("365d", "none", False)
+        interval = "never" if at in held else "365d"
+        assert (fields["interval"], fields["activate"], "args" in fields) == (
+            interval,
+            "none",
+            False,
+        ), at
         assert fields["notes"].strip(), at
     markers = [external[f"rotator/bootstrap/{b}", b]["notes"] for b in BOOTSTRAP]
     assert len(set(markers)) == len(BOOTSTRAP)
@@ -465,7 +544,8 @@ def test_the_keys_rotated_outside_the_tool_are_external_at_365_days(entries):
 
 
 def test_the_never_keys_that_stay_until_their_cards_land(entries):
-    # design R84
+    # design R84; and, since 2026-12-31, what restarts Pilot (test_what_restarts_pilot_is_on_hold),
+    # the read-only roles' markers and the catalog's homeassistant-mcp-token.
     never = {
         (leaf, key, fields["kind"])
         for leaf, by_key in entries.items()
@@ -482,7 +562,22 @@ def test_the_never_keys_that_stay_until_their_cards_land(entries):
         ("shared/samba/users", "mvdbovenkamp", "manual"),
         ("shared/jenkins/admin-password", "password", "manual"),
         ("rotator/approle/eso-dev", "secret_id", "approle"),
+        (CATALOG, "homeassistant-mcp-token", "manual"),
+        *ON_HOLD,
+        *((f"rotator/terraform/{at}", TERRAFORM[at][0], "terraform") for at in HELD),
     }
+
+
+def test_what_restarts_pilot_is_on_hold(entries):
+    """A rotation that restarts production's Pilot, or takes a promotion of PilotDeploy, waits until
+    PilotDeploy's main no longer holds it down; one that restarts pilot-dev, until pilot-dev has a
+    quiet time."""
+    production = "until PilotDeploy's main has no heldDown: true"
+    for leaf, key, kind in ON_HOLD:
+        fields = entries[leaf][key]
+        assert (fields["kind"], fields["interval"]) == (kind, "never"), (leaf, key)
+        assert fields["notes"].startswith("On hold: "), (leaf, key)
+        assert (production in fields["notes"]) == ("/pilot/dev/" not in leaf), (leaf, key)
 
 
 def test_the_leaves_once_manual_carry_the_kind_the_catalog_gives(entries):
@@ -529,6 +624,7 @@ def test_every_scheduled_manual_key_names_the_type_the_catalog_gives_it(entries)
         ("eso/prd/electronics-inventory/prd/openai", "api_key"): "openai-api-key",
         ("eso/prd/intercom/prd/openai", "api_key"): "openai-api-key",
         ("eso/prd/newsfilter/prd/openai", "api_key"): "openai-api-key",
+        ("eso/prd/recipe-import/prd/openai", "api_key"): "openai-api-key",
         (CATALOG, "openai-api-key"): "openai-api-key",
         ("jenkins/openai-ci-cd", "api_key"): "openai-api-key",
         ("eso/prd/electronics-inventory/prd/mouser", "search_api_key"): "mouser-api-key",
@@ -539,6 +635,8 @@ def test_every_scheduled_manual_key_names_the_type_the_catalog_gives_it(entries)
         ("jenkins/grafana-api", "token"): "grafana-api-key",
         (CATALOG, "ssh-key-homeassistant"): "ssh-private-key",
         (CATALOG, "ssh-key-pve"): "ssh-private-key",
+        ("eso/prd/recipe-import/prd/trello", "api_key"): "trello-api-credential",
+        ("eso/prd/recipe-import/prd/trello", "token"): "trello-api-credential",
         ("eso/prd/trello-mcp/prd/trello", "api-key"): "trello-api-credential",
         ("eso/prd/trello-mcp/prd/trello", "token"): "trello-api-credential",
         ("eso/prd/sonos-controller/prd/plex", "token"): "plex-token",
@@ -589,7 +687,10 @@ def test_the_notifications_leaves_mint_their_tokens_and_hold_or_copy_the_bots_ke
         "pilot-app-mvdbovenkamp-token": ("manual", "365d", rollout),
         "pilot-app-dev-pvginkel-token": ("manual", "365d", rollout),
     }
-    got = {key: (f["kind"], f["interval"], f["activate"]) for key, f in entries[NTFY_AUTH].items()}
+    got = {
+        key: (f["kind"], f.get("interval"), f.get("activate"))
+        for key, f in entries[NTFY_AUTH].items()
+    }
     assert got == {
         "pvginkel-password": ("manual", "365d", rollout),
         "mvdbovenkamp-password": ("manual", "365d", rollout),
@@ -597,6 +698,8 @@ def test_the_notifications_leaves_mint_their_tokens_and_hold_or_copy_the_bots_ke
         "pvginkel-hash": ("external", "365d", "none"),
         "mvdbovenkamp-hash": ("external", "365d", "none"),
         "bridge-hash": ("external", "365d", "none"),
+        "operator-password": ("none", None, None),
+        "operator-hash": ("none", None, None),
     }
 
 
@@ -712,6 +815,15 @@ def test_the_catalog_corrections(entries):
         assert activated == {f"k8s-rollout:kubecoder-{stage}/deployment/kubecoder-controller"}
         # Both stages' environments take Pilot's projects bearer, so a rotation writes both copies.
         assert bag["pilot-projects-token"]["kind"] == "copy:eso/prd/pilot/projects-token#token"
+        assert bag["youtrack-mcp-token"]["kind"] == "copy:eso/prd/youtrack/prd/mcp#bearer-token"
+        # Each stage's store environment syncs with that stage's Pilot.
+        assert bag["pilot-sync-token"]["kind"] == f"copy:eso/prd/pilot/{stage}/sync#token"
+        # kubecoder-mcp checks the token, and the environments that hold it restart with the
+        # controller, which auto would leave running: its own pod doesn't read the Secret.
+        assert entries[f"eso/prd/kubecoder/{stage}/mcp-auth-token"]["token"]["activate"] == (
+            f"eso,k8s-rollout:kubecoder-{stage}/deployment/kubecoder-mcp,"
+            f"kubecoder-{stage}/deployment/kubecoder-controller"
+        )
 
 
 def test_the_rotators_own_leaves_are_annotated(entries):
@@ -786,14 +898,16 @@ def test_every_terraform_marker_names_its_repo_application_keeper_and_secret(ent
     for at, (key, repo, path, secret, _) in TERRAFORM.items():
         app, keeper = at.split("/")
         args = {"repo": f"pvginkel/{repo}", "path": path, "app": app, "keeper": keeper}
-        assert terraform[f"rotator/terraform/{at}"] == {
-            key: {
-                "kind": "terraform",
-                "args": args | {"secret": f"{app}/{secret}"},
-                "interval": "14d",
-                "activate": "none",
-            }
+        by_key = terraform[f"rotator/terraform/{at}"]
+        assert list(by_key) == [key], at
+        notes = by_key[key].get("notes")
+        assert {k: v for k, v in by_key[key].items() if k != "notes"} == {
+            "kind": "terraform",
+            "args": args | {"secret": f"{app}/{secret}"},
+            "interval": "never" if at in HELD else "14d",
+            "activate": "none",
         }, at
+        assert (HELD[at] in notes) if at in HELD else notes is None, at
 
 
 @pytest.mark.parametrize("at", sorted(TERRAFORM))

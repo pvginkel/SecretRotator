@@ -325,8 +325,10 @@ eso/prd/kubecoder/dev/catalog:
     kubeconfig-prd-write: {kind: "copy:eso/prd/kubecoder/prd/catalog#kubeconfig-prd-write"}
     openai-api-key: {kind: "copy:eso/prd/kubecoder/prd/catalog#openai-api-key"}
     pilot-projects-token: {kind: "copy:eso/prd/pilot/projects-token#token"}
+    pilot-sync-token: {kind: "copy:eso/prd/pilot/dev/sync#token"}
     tf-backend-age-public-key: {kind: "copy:iac/tf-backend#age_public_key"}
     tf-backend-age-secret-key: {kind: "copy:iac/tf-backend#age_secret_key"}
+    youtrack-mcp-token: {kind: "copy:eso/prd/youtrack/prd/mcp#bearer-token"}
 
 eso/prd/kubecoder/dev/client-token-bot:
   kind: random
@@ -347,10 +349,11 @@ eso/prd/kubecoder/dev/github-token:
     controller clones every repo pvginkel can see; as the catalog's github-rw, environments with
     github: rw and their Terraform state sidecar push (pvginkel/TerraformState)."
 
+# kubecoder-mcp checks the token; the environments that hold it restart with the controller.
 eso/prd/kubecoder/dev/mcp-auth-token:
   kind: random
   interval: 14d
-  activate: auto
+  activate: eso,k8s-rollout:kubecoder-dev/deployment/kubecoder-mcp,kubecoder-dev/deployment/kubecoder-controller
 
 eso/prd/kubecoder/dev/step-ca-provisioner-password:
   kind: copy:eso/prd/kubecoder/prd/step-ca-provisioner-password#password
@@ -365,13 +368,21 @@ eso/prd/kubecoder/prd/bot-token:
     alerts group, where it must be a member that can post."
 
 # The keys without a kind of their own are the leaf's manual ones: argocd-token, grafana-api-key,
-# openai-api-key, ssh-key-homeassistant and ssh-key-pve. ansible-vault-password is the bootstrap
-# tier, external.
+# homeassistant-mcp-token, openai-api-key, ssh-key-homeassistant and ssh-key-pve.
+# ansible-vault-password is the bootstrap tier, external; the other external keys are renewed where
+# they are made and written here by hand.
 eso/prd/kubecoder/prd/catalog:
   kind: manual
   interval: 365d
   activate: k8s-rollout:kubecoder-prd/deployment/kubecoder-controller
   keys:
+    3dhouse-prd-db-readonly-password:
+      kind: external
+      activate: none
+      notes: "The password of the read-only role 3dhouse_prd_readonly, for the 3DHouse environment;
+        Secret 3dhouse-prd/3dhouse-db-readonly holds it first. Renew: run the marker
+        rotator/terraform/3dhouse-prd/readonly, copy the Secret's password here, sync
+        kubecoder-secret-catalog and restart kubecoder-controller, both in kubecoder-prd."
     ansible-vault-password:
       kind: external
       activate: none
@@ -392,8 +403,28 @@ eso/prd/kubecoder/prd/catalog:
       args: {"type":"grafana-api-key"}
       notes: "The FieldnotesApp environment's GRAFANA_TOKEN: posts dashboards (overwrite) and
         queries datasources through Grafana's proxy."
+    homeassistant-mcp-token:
+      interval: never
+      notes: "At never until the server homeassistant-mcp checks a token: it answers a request
+        without one. Every prd environment has this value as HOMEASSISTANT_MCP_TOKEN. Whether it is
+        also a token of Home Assistant itself isn't written down."
+    iotsupport-agent-client-id: {kind: none}
+    iotsupport-agent-client-secret:
+      kind: external
+      activate: none
+      notes: "The secret of the Keycloak client iotsupport-agent, realm homelab, with which agents
+        call IoT Support; no other leaf holds it. Renew: regenerate it in Keycloak's admin console,
+        which ends the old one at once, write it here, sync kubecoder-secret-catalog and restart
+        kubecoder-controller, both in kubecoder-prd."
     iotsupport-keycloak-admin-client-id: {kind: "copy:jenkins/keycloak-iotsupport-admin#client_id"}
     iotsupport-keycloak-admin-client-secret: {kind: "copy:jenkins/keycloak-iotsupport-admin#client_secret"}
+    iotsupport-prd-db-readonly-password:
+      kind: external
+      activate: none
+      notes: "The password of the read-only role iot_prd_readonly, for the IoTSupport environment;
+        Secret iot-prd/iotsupport-db-readonly holds it first. Renew: run the marker
+        rotator/terraform/iot-prd/readonly, copy the Secret's password here, sync
+        kubecoder-secret-catalog and restart kubecoder-controller, both in kubecoder-prd."
     jenkins-mcp-token: {kind: "copy:eso/prd/jenkins-mcp/prd/config#bearer-token"}
     jenkins-token: {kind: jenkins-token, interval: 14d}
     jenkins-user: {kind: none}
@@ -411,7 +442,26 @@ eso/prd/kubecoder/prd/catalog:
       args: {"type":"openai-api-key"}
       notes: "The environments whose manifest asks for it (NewsFilter, ElectronicsInventory,
         DesignAssistant), whose suites call the live API; the dev bag copies it."
+    pilot-dev-test-password:
+      kind: external
+      activate: none
+      notes: "The password of pilot-dev-test-username, the user in Keycloak's realm homelab that
+        PilotApp's environments sign in to Pilot dev with (scripts/dev-sign-in.py). Renew: set a new
+        one in Keycloak's admin console, write it here, sync kubecoder-secret-catalog and restart
+        kubecoder-controller, both in kubecoder-prd."
+    pilot-dev-test-username: {kind: none}
+    pilot-kubecoder-dev-token: {kind: "copy:eso/prd/pilot/dev/kubecoder#token"}
+    pilot-prd-db-readonly-password:
+      kind: external
+      interval: never
+      activate: none
+      notes: "On hold: the password of production Pilot's read-only database role, for the PilotApp
+        environments. A new one needs PilotDeploy's keeper readonly and a promotion, which takes
+        production's Pilot down until PilotDeploy's main has no heldDown: true in
+        config/prd/values.yaml any more. Then copy it here from Secret pilot-prd/pilot-db-readonly,
+        yearly."
     pilot-projects-token: {kind: "copy:eso/prd/pilot/projects-token#token"}
+    pilot-sync-token: {kind: "copy:eso/prd/pilot/prd/sync#token"}
     plex-token: {kind: "copy:eso/prd/sonos-controller/prd/plex#token"}
     proxmox-password: {kind: "copy:iac/proxmox#password"}
     share-deployment-password: {kind: "copy:eso/prd/storage/prd/deploy-user#password"}
@@ -432,6 +482,7 @@ eso/prd/kubecoder/prd/catalog:
     trello-api-key: {kind: "copy:eso/prd/trello-mcp/prd/trello#api-key"}
     trello-bearer-token: {kind: "copy:eso/prd/trello-mcp/prd/trello#bearer-token"}
     trello-token: {kind: "copy:eso/prd/trello-mcp/prd/trello#token"}
+    tvdb-api-key: {kind: "copy:eso/prd/media/prd/mydownloads-tvdb#tvdb-api-key"}
     youtrack-api-key: {kind: youtrack-token, interval: 14d}
     youtrack-mcp-token: {kind: "copy:eso/prd/youtrack/prd/mcp#bearer-token"}
 
@@ -454,10 +505,11 @@ eso/prd/kubecoder/prd/github-token:
     controller clones every repo pvginkel can see; as the catalog's github-rw, environments with
     github: rw and their Terraform state sidecar push (pvginkel/TerraformState)."
 
+# kubecoder-mcp checks the token; the environments that hold it restart with the controller.
 eso/prd/kubecoder/prd/mcp-auth-token:
   kind: random
   interval: 14d
-  activate: auto
+  activate: eso,k8s-rollout:kubecoder-prd/deployment/kubecoder-mcp,kubecoder-prd/deployment/kubecoder-controller
 
 eso/prd/kubecoder/prd/step-ca-provisioner-password:
   kind: step-ca-password
@@ -542,6 +594,14 @@ eso/prd/notifications/prd/ntfy-auth:
         mvdbovenkamp's phone logs in with it at https://ntfy.webathome.org. ntfy takes only
         mvdbovenkamp-hash: hash the new password into it first (Ansible
         docs/runbooks/notifications.md#seeding-both-leaves). mvdbovenkamp then logs in again."
+    operator-hash:
+      kind: none
+      notes: "Dead since 2026-10-31, when ntfy's user operator became pvginkel: nothing reads it,
+        and it goes with operator-password."
+    operator-password:
+      kind: none
+      notes: "Dead since 2026-10-31, when ntfy's user operator became pvginkel: it logs in nowhere,
+        and it goes with operator-hash."
     pvginkel-hash:
       kind: external
       activate: none
@@ -596,6 +656,23 @@ eso/prd/notifications/prd/registrations:
         page, and Pilot's backend sends the operator's notifications under it. Pilot keeps it in
         its own database; no leaf holds a copy."
 
+eso/prd/pilot/dev/kubecoder:
+  kind: external
+  interval: never
+  activate: none
+  notes: "On hold: Pilot dev's credential as kubecoder-dev's client pilot. The kind kubecoder-client
+    reaches production's controller alone; it takes this key once it reaches kubecoder-dev's too.
+    Until then by hand, at a quiet moment on pilot-dev: POST /clients on kubecoder-dev, the token
+    here and in its copy, then sync both and restart pilot-dev/deployment/pilot."
+
+eso/prd/pilot/dev/sync:
+  kind: random
+  interval: never
+  activate: auto
+  notes: "On hold: the bearer Pilot dev takes its store environment's sync with. A rotation restarts
+    deployment/pilot in pilot-dev, which is in use day and night. Until a time is set at which
+    pilot-dev is quiet, it is run by hand at such a moment. Then 14d."
+
 eso/prd/pilot/dev/vapid:
   kind: external
   interval: 365d
@@ -606,6 +683,15 @@ eso/prd/pilot/dev/vapid:
     put -mount=kv eso/prd/pilot/dev/vapid private_key=-, then force-sync its ExternalSecret and
     restart deployment/pilot in pilot-dev."
 
+eso/prd/pilot/prd/kubecoder:
+  kind: kubecoder-client
+  args: {"client":"pilot"}
+  interval: never
+  activate: auto
+  notes: "On hold: production Pilot's credential as KubeCoder's client pilot. A rotation restarts
+    production's Pilot, which is held until PilotDeploy's main has no heldDown: true in
+    config/prd/values.yaml any more. Then 365d."
+
 eso/prd/pilot/prd/status-matrix-mqtt:
   kind: mosquitto-user
   interval: 365d
@@ -615,6 +701,14 @@ eso/prd/pilot/prd/status-matrix-mqtt:
   notes: "The status-matrix glue's broker user pilot-status-matrix (username); its bcrypt hash is
     the pilot-status-matrix line of HomelabAppsDeploy mosquitto/config/prd/values.yaml, which the
     broker reads only on a restart of mosquitto-prd/deployment/mosquitto."
+
+eso/prd/pilot/prd/sync:
+  kind: random
+  interval: never
+  activate: auto
+  notes: "On hold: the bearer production's Pilot takes its store environment's sync with. A rotation
+    restarts production's Pilot, which is held until PilotDeploy's main has no heldDown: true in
+    config/prd/values.yaml any more. Then 14d."
 
 eso/prd/pilot/prd/vapid:
   kind: external
@@ -632,8 +726,10 @@ eso/prd/pilot/prd/youtrack-webhook-token:
 
 eso/prd/pilot/projects-token:
   kind: random
-  interval: 14d
+  interval: never
   activate: auto
+  notes: "On hold: a rotation restarts production's Pilot, which is held until PilotDeploy's main
+    has no heldDown: true in config/prd/values.yaml any more. Then 14d again."
 
 eso/prd/postgres-pas/pgadmin-admin:
   kind: cnpg-role
@@ -671,6 +767,28 @@ eso/prd/prometheus/prd/telegram:
       notes: "Alertmanager's own bot (slice 018), neither the Jenkins nor the telegram-mcp bot:
         posts alerts in the chat of chat_id."
     chat_id: {kind: none}
+
+eso/prd/recipe-import/prd/openai:
+  kind: manual
+  args: {"type":"openai-api-key"}
+  interval: 365d
+  activate: auto
+  notes: "RecipeImportServer's own key, with which it reads a recipe page or photo. The OpenAI
+    project it is made in has to allow the models the server asks for (RecipeImportServer
+    backend/app/app_config.py)."
+
+eso/prd/recipe-import/prd/trello:
+  kind: manual
+  args: {"type":"trello-api-credential"}
+  interval: 365d
+  activate: auto
+  keys:
+    api_key:
+      notes: "RecipeImportServer's Trello API key, with which it makes the recipe cards. token
+        authorizes it: a new key needs a new token."
+    token:
+      notes: "RecipeImportServer's own user token for api_key. Its Trello account has to be a member
+        of the recipe board (trello.boardId in RecipeImportDeploy config/prd/values.yaml)."
 
 eso/prd/registry/prd/http-signing:
   kind: random
@@ -762,8 +880,11 @@ eso/prd/youtrack/prd/mcp:
 
 eso/prd/youtrack/prd/webhook-token:
   kind: random
-  interval: 14d
+  interval: never
   activate: jenkins-job:YouTrack/YouTrackConfiguration?ROTATE_TOKEN=true
+  notes: "On hold: its copy eso/prd/pilot/prd/youtrack-webhook-token restarts production's Pilot,
+    which is held until PilotDeploy's main has no heldDown: true in config/prd/values.yaml any more.
+    Then 14d again."
 
 eso/prd/zigbee2mqtt/prd/app:
   kind: random
@@ -1053,11 +1174,9 @@ rotator/terraform/credentials:
   args: {"type":"github-pat"}
   interval: 365d
   activate: none
-  notes: "The terraform kind's token: fine-grained, on pvginkel, permission Contents read and write
-    and nothing more, repository access only these nine: ElectronicsInventoryDeploy, IotDeploy,
-    HomelabAppsDeploy, DnsmasqDeploy, FieldnotesDeploy, Zigbee2mqttDeploy, KerstDinerDeploy,
-    PlatformAddOnsDeploy, PilotDeploy (dev stage). It commits keepers to
-    [<app>/]config/<stage>/rotation.tfvars on main."
+  notes: "The terraform kind's token: fine-grained, on pvginkel, repository access all repositories,
+    permission Contents read and write and nothing more. It commits keepers to
+    [<app>/]config/<stage>/rotation.tfvars on the main of each deploy repository with a marker."
 
 # The ssh-key kind's GitHub token, minted by the operator.
 rotator/ssh-key/credentials:
@@ -1179,6 +1298,37 @@ rotator/bootstrap/seal-key:
 # Marker leaves for the credentials Terraform mints in an app's PreSync hook (R11), each at
 # rotator/terraform/<Argo Application>/<keeper>; a keeper is named after the Terraform block whose
 # credential it re-mints.
+rotator/terraform/3dhouse-prd/db:
+  marker: password
+  kind: terraform
+  args: {"repo":"pvginkel/3DHouseDeploy","path":"","app":"3dhouse-prd","keeper":"db","secret":"3dhouse-prd/3dhouse-db"}
+  interval: 14d
+  activate: none
+
+rotator/terraform/3dhouse-prd/keycloak_client:
+  marker: client_secret
+  kind: terraform
+  args: {"repo":"pvginkel/3DHouseDeploy","path":"","app":"3dhouse-prd","keeper":"keycloak_client","secret":"3dhouse-prd/keycloak-client"}
+  interval: 14d
+  activate: none
+
+rotator/terraform/3dhouse-prd/readonly:
+  marker: password
+  kind: terraform
+  args: {"repo":"pvginkel/3DHouseDeploy","path":"","app":"3dhouse-prd","keeper":"readonly","secret":"3dhouse-prd/3dhouse-db-readonly"}
+  interval: never
+  activate: none
+  notes: "At never until the kind also writes the copy: a rotation renews Secret
+    3dhouse-db-readonly alone, and the KubeCoder prd catalog's 3dhouse-prd-db-readonly-password
+    would go stale. Run it by hand with that key's own steps."
+
+rotator/terraform/3dhouse-prd/s3:
+  marker: access_key
+  kind: terraform
+  args: {"repo":"pvginkel/3DHouseDeploy","path":"","app":"3dhouse-prd","keeper":"s3","secret":"3dhouse-prd/s3-credentials"}
+  interval: 14d
+  activate: none
+
 rotator/terraform/dnsmasq-prd/keycloak_client:
   marker: client_secret
   kind: terraform
@@ -1256,6 +1406,16 @@ rotator/terraform/iot-prd/keycloak_client_admin:
   interval: 14d
   activate: none
 
+rotator/terraform/iot-prd/readonly:
+  marker: password
+  kind: terraform
+  args: {"repo":"pvginkel/IotDeploy","path":"","app":"iot-prd","keeper":"readonly","secret":"iot-prd/iotsupport-db-readonly"}
+  interval: never
+  activate: none
+  notes: "At never until the kind also writes the copy: a rotation renews Secret
+    iotsupport-db-readonly alone, and the KubeCoder prd catalog's
+    iotsupport-prd-db-readonly-password would go stale. Run it by hand with that key's own steps."
+
 rotator/terraform/iot-prd/s3:
   marker: access_key
   kind: terraform
@@ -1288,27 +1448,43 @@ rotator/terraform/pilot-dev/keycloak_client:
   marker: client_secret
   kind: terraform
   args: {"repo":"pvginkel/PilotDeploy","path":"","app":"pilot-dev","keeper":"keycloak_client","secret":"pilot-dev/keycloak-client"}
-  interval: 14d
+  interval: never
   activate: none
+  notes: "On hold: a rotation commits to PilotDeploy's main by itself and restarts deployment/pilot
+    and deployment/pilot-core in pilot-dev, which is in use day and night. Until a time is set at
+    which pilot-dev is quiet, it is run by hand at such a moment. Then 14d again."
 
 rotator/terraform/pilot-dev/keycloak_client_projects:
   marker: client_secret
   kind: terraform
   args: {"repo":"pvginkel/PilotDeploy","path":"","app":"pilot-dev","keeper":"keycloak_client_projects","secret":"pilot-dev/keycloak-client-projects"}
-  interval: 14d
+  interval: never
   activate: none
+  notes: "On hold: a rotation commits to PilotDeploy's main by itself and restarts deployment/pilot
+    and deployment/pilot-core in pilot-dev, which is in use day and night. Until a time is set at
+    which pilot-dev is quiet, it is run by hand at such a moment. Then 14d again."
 
 rotator/terraform/pilot-dev/keycloak_client_service:
   marker: client_secret
   kind: terraform
   args: {"repo":"pvginkel/PilotDeploy","path":"","app":"pilot-dev","keeper":"keycloak_client_service","secret":"pilot-dev/keycloak-client-service"}
-  interval: 14d
+  interval: never
   activate: none
+  notes: "On hold: a rotation commits to PilotDeploy's main by itself and restarts
+    deployment/pilot in pilot-dev, which is in use day and night. Until a time is
+    set at which pilot-dev is quiet, it is run by hand at such a moment. Then 14d again."
 
 rotator/terraform/postgres-pas-prd/backups:
   marker: token
   kind: terraform
   args: {"repo":"pvginkel/HomelabAppsDeploy","path":"postgres-pas","app":"postgres-pas-prd","keeper":"backups","secret":"postgres-pas-prd/postgres-backup-upload"}
+  interval: 14d
+  activate: none
+
+rotator/terraform/recipe-import-prd/keycloak_client:
+  marker: client_secret
+  kind: terraform
+  args: {"repo":"pvginkel/RecipeImportDeploy","path":"","app":"recipe-import-prd","keeper":"keycloak_client","secret":"recipe-import-prd/keycloak-client"}
   interval: 14d
   activate: none
 

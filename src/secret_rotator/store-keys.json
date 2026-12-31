@@ -163,8 +163,10 @@
     "kubeconfig-prd-write",
     "openai-api-key",
     "pilot-projects-token",
+    "pilot-sync-token",
     "tf-backend-age-public-key",
-    "tf-backend-age-secret-key"
+    "tf-backend-age-secret-key",
+    "youtrack-mcp-token"
   ],
   "eso/prd/kubecoder/dev/client-token-bot": [
     "token"
@@ -185,6 +187,7 @@
     "token"
   ],
   "eso/prd/kubecoder/prd/catalog": [
+    "3dhouse-prd-db-readonly-password",
     "ansible-vault-password",
     "argocd-token",
     "backup-server-token",
@@ -194,8 +197,12 @@
     "fieldnotes-skills-token",
     "github-rw",
     "grafana-api-key",
+    "homeassistant-mcp-token",
+    "iotsupport-agent-client-id",
+    "iotsupport-agent-client-secret",
     "iotsupport-keycloak-admin-client-id",
     "iotsupport-keycloak-admin-client-secret",
+    "iotsupport-prd-db-readonly-password",
     "jenkins-mcp-token",
     "jenkins-token",
     "jenkins-user",
@@ -205,7 +212,12 @@
     "mosquitto-password",
     "mosquitto-username",
     "openai-api-key",
+    "pilot-dev-test-password",
+    "pilot-dev-test-username",
+    "pilot-kubecoder-dev-token",
+    "pilot-prd-db-readonly-password",
     "pilot-projects-token",
+    "pilot-sync-token",
     "plex-token",
     "proxmox-password",
     "share-deployment-password",
@@ -217,6 +229,7 @@
     "trello-api-key",
     "trello-bearer-token",
     "trello-token",
+    "tvdb-api-key",
     "youtrack-api-key",
     "youtrack-mcp-token"
   ],
@@ -260,6 +273,8 @@
     "bridge-token",
     "mvdbovenkamp-hash",
     "mvdbovenkamp-password",
+    "operator-hash",
+    "operator-password",
     "pvginkel-hash",
     "pvginkel-password"
   ],
@@ -279,12 +294,24 @@
     "pilot-app-mvdbovenkamp-token",
     "pilot-app-pvginkel-token"
   ],
+  "eso/prd/pilot/dev/kubecoder": [
+    "token"
+  ],
+  "eso/prd/pilot/dev/sync": [
+    "token"
+  ],
   "eso/prd/pilot/dev/vapid": [
     "private_key"
+  ],
+  "eso/prd/pilot/prd/kubecoder": [
+    "token"
   ],
   "eso/prd/pilot/prd/status-matrix-mqtt": [
     "password",
     "username"
+  ],
+  "eso/prd/pilot/prd/sync": [
+    "token"
   ],
   "eso/prd/pilot/prd/vapid": [
     "private_key"
@@ -312,6 +339,13 @@
   "eso/prd/prometheus/prd/telegram": [
     "bot_token",
     "chat_id"
+  ],
+  "eso/prd/recipe-import/prd/openai": [
+    "api_key"
+  ],
+  "eso/prd/recipe-import/prd/trello": [
+    "api_key",
+    "token"
   ],
   "eso/prd/registry/prd/http-signing": [
     "secret"
@@ -491,6 +525,18 @@
   "rotator/telegram": [
     "token"
   ],
+  "rotator/terraform/3dhouse-prd/db": [
+    "password"
+  ],
+  "rotator/terraform/3dhouse-prd/keycloak_client": [
+    "client_secret"
+  ],
+  "rotator/terraform/3dhouse-prd/readonly": [
+    "password"
+  ],
+  "rotator/terraform/3dhouse-prd/s3": [
+    "access_key"
+  ],
   "rotator/terraform/credentials": [
     "token"
   ],
@@ -527,6 +573,9 @@
   "rotator/terraform/iot-prd/keycloak_client_admin": [
     "client_secret"
   ],
+  "rotator/terraform/iot-prd/readonly": [
+    "password"
+  ],
   "rotator/terraform/iot-prd/s3": [
     "access_key"
   ],
@@ -550,6 +599,9 @@
   ],
   "rotator/terraform/postgres-pas-prd/backups": [
     "token"
+  ],
+  "rotator/terraform/recipe-import-prd/keycloak_client": [
+    "client_secret"
   ],
   "rotator/terraform/storage-prd/backup_reader": [
     "access_key"

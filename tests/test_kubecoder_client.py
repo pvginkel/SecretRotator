@@ -150,9 +150,21 @@ class TestTheSeed:
         assert (entry.kind, entry.args, entry.interval) == (KIND, {"client": CLIENT}, 365)
         assert [s.name for s in entry.activate] == ["eso", "k8s-rollout"]
         assert KubeCoderClient().args_problems(entry.args) == []
-        assert [leaf for leaf, by in entries.items() for e in by.values() if e.kind == KIND] == [
-            LEAF
-        ]
+
+    def test_the_kind_s_leaves_are_fieldnotes_and_production_pilot_s(self):
+        entries = audit(seed_store()).entries
+        clients = {
+            leaf: (e.args, e.interval)
+            for leaf, by in entries.items()
+            for e in by.values()
+            if e.kind == KIND
+        }
+        # Pilot's is on hold: its rotation restarts production's Pilot (test_seed's ON_HOLD).
+        assert clients == {
+            LEAF: ({"client": CLIENT}, 365),
+            "eso/prd/pilot/prd/kubecoder": ({"client": "pilot"}, None),
+        }
+        assert all(KubeCoderClient().args_problems(args) == [] for args, _ in clients.values())
 
     def test_the_kind_has_no_counterpart_leaf(self):
         assert not any(leaf.startswith("rotator/kubecoder-client") for leaf in seed_store())
