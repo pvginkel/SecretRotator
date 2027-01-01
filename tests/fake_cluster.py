@@ -214,8 +214,8 @@ def settle(kind, obj, ready=None):
     obj["status"] = {"observedGeneration": generation, **status}
 
 
-def application(name, *, health="Healthy", hook=None, upstream=False):
-    """An Argo CD Application as the releases chart makes one, auto-syncing main, Synced at HEAD
+def application(name, *, health="Healthy", hook=None, upstream=False, follows="main"):
+    """An Argo CD Application as the releases chart makes one, auto-syncing follows, Synced at HEAD
     by an auto-sync that succeeded a day before the fake clock's 0; hook: its PreSync hook's
     parameters, each hook.<key> as the chart renders it. upstream: an upstream app's, multi-source
     as grafana-prd's was on 2026-11-21: the chart from its Helm repository at CHART_VERSION, the
@@ -226,7 +226,7 @@ def application(name, *, health="Healthy", hook=None, upstream=False):
     if hook:
         params = [{"name": f"hook.{key}", "value": value} for key, value in hook.items()]
         source["helm"] = {"parameters": params, "valueFiles": ["../config/prd/values.yaml"]}
-    source |= {"targetRevision": "main"}
+    source |= {"targetRevision": follows}
     spec = {"syncPolicy": {"automated": {"prune": True, "selfHeal": False}, "retry": RETRY}}
     if upstream:
         if hook:
@@ -237,7 +237,7 @@ def application(name, *, health="Healthy", hook=None, upstream=False):
             "targetRevision": CHART_VERSION,
             "helm": {"valueFiles": ["$values/config/prd/values.yaml"]},
         }
-        values = {"repoURL": source["repoURL"], "targetRevision": "main", "ref": "values"}
+        values = {"repoURL": source["repoURL"], "targetRevision": follows, "ref": "values"}
         spec["sources"] = [chart, values, source]
         revision = {"revisions": source_revisions(spec, HEAD)}
         result = {"revision": ""} | revision  # as Argo CD resolves a multi-source sync

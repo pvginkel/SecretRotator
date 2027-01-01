@@ -86,7 +86,7 @@ class World:
 
     def commits(self):
         """The commits on main after the first."""
-        return self.github.repos[REPO][1:]
+        return self.github.log(REPO)[1:]
 
     def puts(self):
         return [r for r in self.github.requests if r[0] == "PUT"]
@@ -257,11 +257,11 @@ class TestACommit:
     def test_a_file_that_does_not_read_back_as_committed_fails_it_as_landed(self):
         world = World()
 
-        def theirs_after(repo, sha):
-            world.github.on_commit.clear()
+        def theirs_after(repo, branch, sha):
+            world.github.on_move.clear()
             world.github.push(repo, PATH, THEIRS)
 
-        world.github.on_commit.append(theirs_after)
+        world.github.on_move.append(theirs_after)
         assert world.executor.run() is Outcome.FAILED
         ours, _ = world.commits()
         assert world.failure().error == (
@@ -295,11 +295,11 @@ class TestTheUndo:
     def test_a_re_run_after_its_commit_landed_keeps_the_text_that_commit_replaced(self):
         world = World(failing())
 
-        def theirs_after(repo, sha):
-            world.github.on_commit.clear()
+        def theirs_after(repo, branch, sha):
+            world.github.on_move.clear()
             world.github.push(repo, PATH, THEIRS)
 
-        world.github.on_commit.append(theirs_after)
+        world.github.on_move.append(theirs_after)
         assert world.executor.run() is Outcome.FAILED
         assert world.failure().step.id == STEP  # its read-back found their push
         world.recorder.events.clear()

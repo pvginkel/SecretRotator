@@ -1021,7 +1021,7 @@ def test_a_terraform_marker_takes_the_keeper_file_its_application_s_hook_reads(e
     assert ("sources" in application["spec"]) == upstream
     keeper = Keeper.of(entries[f"rotator/terraform/{at}"][key]["args"])
     where = f"{path}/" if path else ""
-    assert keeper_file(application, keeper) == f"{where}config/{stage}/rotation.tfvars"
+    assert keeper_file(application, keeper) == (f"{where}config/{stage}/rotation.tfvars", "main")
 
 
 @pytest.mark.parametrize("at", sorted(TERRAFORM))

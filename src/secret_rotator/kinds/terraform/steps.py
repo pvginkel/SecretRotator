@@ -1,8 +1,8 @@
 """The terraform kind's own steps (design §4.2: custom steps are the plugin's):
-terraform.commit_keeper, built on the core's commit (githubsteps.Commit), and
-terraform.prove_remint. GitHub is reached under the token rotator/terraform/credentials holds, read
-when a step runs: the kind's own, not rotator/github's. No detail or error they report carries a
-credential or a Secret's fingerprint."""
+terraform.commit_keeper, built on the core's commit (githubsteps.Commit) and, for a stage that
+follows prd, on Promoted, and terraform.prove_remint. GitHub is reached under the token
+rotator/terraform/credentials holds, read when a step runs: the kind's own, not rotator/github's. No
+detail or error they report carries a credential or a Secret's fingerprint."""
 
 import hashlib
 import json
@@ -15,9 +15,11 @@ from secret_rotator.cluster import APPLICATIONS, Cluster, SecretRef
 from secret_rotator.github import GitHub
 from secret_rotator.githubsteps import BRANCH, Commit, connect
 from secret_rotator.kinds.terraform import keepers
+from secret_rotator.kinds.terraform.promoted import Promoted
 from secret_rotator.model import Context, Step, StepFailed, not_landed
 
 CREDENTIALS = "rotator/terraform/credentials"  # key token
+PROMOTED = "prd"  # the branch of a stage that only a promotion moves, and this kind's commits
 # hook.repo as the releases chart renders it (ArgoCDDeploy releases/templates/_helpers.tpl).
 HOOK_REPO = re.compile(r"https://github\.com/(?P<repo>[^/]+/[^/]+?)(?:\.git)?")
 NO_UNDO = (
@@ -86,13 +88,17 @@ def _hook_source(application: dict) -> dict:
     return next(hooked, {})
 
 
-def keeper_file(application: dict, keeper: Keeper) -> str:
-    """The keeper file the Application's PreSync hook reads: config/<hook.stage>/rotation.tfvars
-    in the directory of the repo it applies. StepFailed when the hook applies another repo or
-    directory than the marker names, or its source tracks another branch than main: no sync of it
-    would take the commit."""
-    source = _hook_source(application)
-    params = _parameters(source)
+def followed(application: dict) -> str | None:
+    """The branch the source with the Application's PreSync hook tracks."""
+    return _hook_source(application).get("targetRevision")
+
+
+def keeper_file(application: dict, keeper: Keeper) -> tuple[str, str]:
+    """The keeper file the Application's PreSync hook reads, config/<hook.stage>/rotation.tfvars
+    in the directory of the repo it applies, and the branch it reads it on. StepFailed when the
+    hook applies another repo or directory than the marker names, or its source tracks another
+    branch than main or prd: the kind moves no other."""
+    params = _parameters(_hook_source(application))
     app = keeper.app
     stage = params.get("hook.stage")
     if not stage:
@@ -110,26 +116,28 @@ def keeper_file(application: dict, keeper: Keeper) -> str:
             f"Argo Application {app}'s hook applies {path or 'the root'} of {keeper.repo}, not "
             f"the marker's {keeper.path or 'root'}"
         )
-    if source.get("targetRevision") != BRANCH:
-        raise StepFailed(
-            f"Argo Application {app} tracks {source.get('targetRevision')}, not {BRANCH}"
-        )
-    return f"{path}/config/{stage}/rotation.tfvars" if path else f"config/{stage}/rotation.tfvars"
+    branch = followed(application)
+    if branch not in (BRANCH, PROMOTED):
+        raise StepFailed(f"Argo Application {app} tracks {branch}, not {BRANCH} or {PROMOTED}")
+    file = f"config/{stage}/rotation.tfvars"
+    return f"{path}/{file}" if path else file, branch
 
 
 class CommitKeeper(Commit):
     """Commits a new value of the marker's keeper to the keeper file the Application's hook reads,
-    on main, as `rotate <keeper> (secret-rotator)`, and stages the commit's SHA (Commit). Before it
-    commits it fingerprints the Secret the marker names, into the process's memory alone, with the
-    commit: what the proof compares the Secret with.
+    as `rotate <keeper> (secret-rotator)`, and stages the commit's SHA (Commit): on main for a
+    stage that follows it, and for one that follows prd over prd's tip, into main and onto prd
+    (Promoted). Before it commits it fingerprints the Secret the marker names, into the process's
+    memory alone, with the commit: what the proof compares the Secret with.
 
     The value is the UTC time the step started, to the second; the step refuses one that does not
-    sort after the value the file holds, so the file never held it. A conflict is read again and
-    retried as Commit.commit retries it. A re-run in the process that made the staged commit
-    commits nothing; any other commits afresh.
+    sort after the value the file holds, so the file never held it. What changed meanwhile is read
+    again and retried as Commit.commit and Promoted.rotate retry it. A re-run in the process that
+    made the staged commit commits nothing; any other commits afresh, as does any after a run that
+    stopped between main and prd.
 
-    Every failure before the commit, and those Commit.commit names, report that the step did not
-    land."""
+    Every failure before the commit, and those Commit.commit and Promoted.rotate name, report that
+    the step did not land."""
 
     type = "terraform.commit_keeper"
     no_undo = NO_UNDO
@@ -154,31 +162,28 @@ class CommitKeeper(Commit):
             application = self.cluster.kube.get(f"{APPLICATIONS}/{self.keeper.app}")
             if application is None:
                 raise StepFailed(f"Argo Application {self.keeper.app} does not exist")
-            file = keeper_file(application, self.keeper)
+            file, branch = keeper_file(application, self.keeper)
             connect(self.github, ctx, CREDENTIALS)
             before = fingerprint(self.cluster, self.keeper.secret)
         except Exception as e:
             raise not_landed(e) from e
         value = ctx.now.strftime("%Y-%m-%dT%H:%M:%SZ")
         name = self.keeper.name
-        sha = self.commit(ctx, file, lambda held: self._text(file, held, value), f"rotate {name}")
-        self.made[sha] = Made(before, value, file)
-        return f"{sha[:7]}: {name} = {value} in {file}"
-
-    def _text(self, file: str, held: str, value: str) -> str:
-        """The keeper file with the keeper at the new value."""
-        repo, name = self.keeper.repo, self.keeper.name
-        try:
-            head, epochs = keepers.parse(held)
-        except ValueError as e:
-            raise StepFailed(f"{repo} {file}: {e}") from None
-        current = epochs.get(name)
-        if current is not None and current >= value:
-            raise StepFailed(
-                f"{repo} {file} holds {name} = {current}, which does not sort before the new "
-                f"{value}: a value it held re-mints nothing"
+        where = ""
+        if branch == PROMOTED:
+            stage = Promoted(self.github, self.repo, file, PROMOTED, BRANCH)
+            sha = stage.rotate(name, value, ctx.progress)
+            ctx.stage(self.staged, sha)
+            where = f" on {PROMOTED}, and in {BRANCH}"
+        else:
+            sha = self.commit(
+                ctx,
+                file,
+                lambda held: keepers.renewed(f"{self.repo} {file}", held, name, value),
+                f"rotate {name}",
             )
-        return keepers.render(head, epochs | {name: value})
+        self.made[sha] = Made(before, value, file)
+        return f"{sha[:7]}: {name} = {value} in {file}{where}"
 
 
 class ProveRemint(Step):

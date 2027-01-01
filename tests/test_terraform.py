@@ -6,7 +6,9 @@ of a revision that contains the commit, proves that the Secret changed (ruling F
 marker, restarts every workload that reads the Secret (ruling D1) and stamps. Nothing undoes the
 commit, and a plan taken up past its commit by another process commits afresh before it proves
 anything. An upstream app's Application is multi-source: the hook's parameters are on one of its
-sources, and its syncs carry a revision per source (SR-13)."""
+sources, and its syncs carry a revision per source (SR-13). A stage that follows prd, which only a
+promotion moves, has its commit over prd's tip, in main first and then on prd, with nothing else of
+main."""
 
 import base64
 import datetime
@@ -27,6 +29,7 @@ from secret_rotator.contract import MARKER_VALUE
 from secret_rotator.executor import AbortRefused, Executor, Outcome
 from secret_rotator.githubsteps import CONFLICT_TRIES
 from secret_rotator.kinds.terraform import Terraform, keepers
+from secret_rotator.kinds.terraform.promoted import Promoted
 from secret_rotator.kinds.terraform.steps import CREDENTIALS, NO_UNDO
 from secret_rotator.model import Finished, Progress
 from secret_rotator.plan import PlanError, make
@@ -51,6 +54,7 @@ POD = "iot-prd/deployment/iotsupport"
 PLAN = ["terraform.marker:password", COMMIT, SYNC, PROVE, "kv.write", f"k8s.rollout:{POD}"]
 PLAN += ["kv.stamp"]
 START = datetime.datetime(2026, 10, 5, 2, 0, tzinfo=datetime.UTC)
+ROTATE = "rotate postgres (secret-rotator)"
 VALUE = re.compile(r"2026-10-0[56]T02:\d\d:\d\dZ")
 
 
@@ -76,12 +80,12 @@ def store_of(args=ARGS, activate="none"):
     }
 
 
-def objects(hook=HOOK, *, readers=True, upstream=False):
-    """(resource, object) of the app as prd holds it: its Application, multi-source with
-    upstream, the Secret Terraform writes, a CronJob and, with readers, a Deployment that read it,
-    and a Deployment that does not."""
+def objects(hook=HOOK, *, readers=True, upstream=False, follows="main"):
+    """(resource, object) of the app as prd holds it: its Application, multi-source with upstream,
+    of the branch it follows, the Secret Terraform writes, a CronJob and, with readers, a
+    Deployment that read it, and a Deployment that does not."""
     found = [
-        ("applications", application(APP, hook=hook, upstream=upstream)),
+        ("applications", application(APP, hook=hook, upstream=upstream, follows=follows)),
         ("secrets", secret(NS, SECRET, username="iotsupport", password="SECRET-at-install")),
         ("deployments", workload("Deployment", NS, "other", pod_spec(env=["other"]), app=APP)),
         (
@@ -100,9 +104,10 @@ def objects(hook=HOOK, *, readers=True, upstream=False):
 
 class World:
     """The marker on the fake OpenBao with the kind's token, the deploy repo on the fake GitHub,
-    whose pushes reach Argo CD's auto-sync, and the app on the fake cluster, whose PreSync hook's
-    Terraform re-mints the password when the keeper it reads at the synced revision changed, as
-    long as the keeper is wired to the password."""
+    whose pushes to the branch the Application follows reach Argo CD's auto-sync, and the app on the
+    fake cluster, whose PreSync hook's Terraform re-mints the password when the keeper it reads at
+    the synced revision changed, as long as the keeper is wired to the password. Of a stage that
+    follows prd, prd starts at main's commit."""
 
     def __init__(
         self,
@@ -114,6 +119,7 @@ class World:
         text=EMPTY,
         file=FILE,
         upstream=False,
+        follows="main",
     ):
         self.store = store_of(args, activate)
         self.bao = fake_of(
@@ -123,12 +129,34 @@ class World:
         self.file = file
         self.github = FakeGitHub()
         self.github.repo(REPO, {file: text, "config/prd/values.yaml": "image: 1\n"}, sha=HEAD)
-        self.cluster = FakeCluster(objects(hook, readers=readers, upstream=upstream))
-        self.github.on_commit.append(lambda repo, sha: self.cluster.push(APP, sha))
+        self.github.branches[REPO][follows] = HEAD
+        self.follows = follows
+        app = objects(hook, readers=readers, upstream=upstream, follows=follows)
+        self.cluster = FakeCluster(app)
+        # What the followed branch had that main lacked after any move of a branch.
+        self.stray = []
+        self.github.on_move.append(self.moved)
         self.cluster.presync[APP] = self.hook
         self.wired = True
         self.applied = None  # the keeper value the hook's Terraform last applied
         self.kind = Terraform()
+
+    def moved(self, repo, branch, sha):
+        if branch == self.follows:
+            self.cluster.push(APP, sha)
+        self.stray += self.github.history(repo, self.tip()) - self.github.history(
+            repo, self.tip("main")
+        )
+
+    def tip(self, branch=None):
+        """The SHA the branch is at, by default the one the Application follows."""
+        return self.github.head(REPO, branch or self.follows)["sha"]
+
+    def rotations(self, branch=None):
+        """The rotator's keeper commits the branch has, oldest first."""
+        history = self.github.history(REPO, self.tip(branch))
+        made = self.github.repos[REPO].items()
+        return [c for sha, c in made if sha in history and c["message"] == ROTATE]
 
     def hook(self, revision):
         held = self.github.file_at(REPO, revision, self.file)
@@ -171,7 +199,7 @@ class World:
 
     def commits(self):
         """The commits on main after the first."""
-        return self.github.repos[REPO][1:]
+        return self.github.log(REPO)[1:]
 
     def keeper(self, commit):
         return keepers.parse(commit["files"][self.file])[1]["postgres"]
@@ -474,7 +502,7 @@ class TestARotation:
         spec = world.cluster.get("applications", "argocd-prd", APP)["spec"]
         spec["sources"][-1]["targetRevision"] = "release"
         assert world.executor().run() is Outcome.FAILED
-        assert world.failure().error == "Argo Application iot-prd tracks release, not main"
+        assert world.failure().error == "Argo Application iot-prd tracks release, not main or prd"
         assert world.github.requests == []
 
     def test_an_application_on_another_branch_fails_before_its_commit(self):
@@ -483,7 +511,7 @@ class TestARotation:
             "release"
         )
         assert world.executor().run() is Outcome.FAILED
-        assert world.failure().error == "Argo Application iot-prd tracks release, not main"
+        assert world.failure().error == "Argo Application iot-prd tracks release, not main or prd"
         assert world.github.requests == []
 
     @pytest.mark.parametrize(
@@ -507,7 +535,7 @@ class TestARotation:
     )
     def test_a_keeper_file_it_cannot_take_fails_it_before_its_commit(self, text, why):
         world = World(text="")
-        world.github.repos[REPO][0]["files"] = {} if text is None else {FILE: text}
+        world.github.head(REPO)["files"] = {} if text is None else {FILE: text}
         executor = world.executor()
         assert executor.run() is Outcome.FAILED
         assert world.failure().error == why and world.commits() == []
@@ -522,6 +550,412 @@ class TestARotation:
             f"{CREDENTIALS} cannot be read: no such leaf, or its current version is deleted"
         )
         assert executor.abort() is Outcome.CANCELLED
+
+
+GIT = f"/repos/{REPO}/git"
+MOVE_MAIN = ("PATCH", f"{GIT}/refs/heads/main")
+MOVE_PRD = ("PATCH", f"{GIT}/refs/heads/prd")
+MAKE = ("POST", f"{GIT}/commits")
+VALUES = "config/prd/values.yaml"
+WAITING = (
+    '# Written by the secret rotator.\nrotation_epoch = {\n  "s3" = "2026-10-04T00:00:00Z"\n}\n'
+)
+
+
+def promoted(*, ahead=False, **kwargs):
+    """The World of a stage that follows prd; ahead: main has a pin, and another keeper in the
+    keeper file, that wait for a promotion."""
+    world = World(follows="prd", **kwargs)
+    if ahead:
+        world.github.push(REPO, VALUES, "image: 2\n", "a pin")
+        world.github.push(REPO, FILE, WAITING, "another keeper")
+    return world
+
+
+def moves(world):
+    """Each move of a branch the kind asked for, in order, with the commit."""
+    return [
+        (path.rsplit("/", 1)[1], body["sha"])
+        for method, path, _, body in world.github.requests
+        if method == "PATCH"
+    ]
+
+
+class TestAStageThatFollowsPrd:
+    def test_its_plan_is_any_other_s_and_its_description_says_where_the_commit_goes(self):
+        plan = promoted().plan()
+        assert ids(plan) == PLAN and not plan.needs_operator
+        assert plan.description == (
+            "The tool commits a new postgres keeper to pvginkel/IotDeploy, waits for Argo CD to "
+            "sync iot-prd, whose PreSync hook's Terraform re-mints the credential into Secret "
+            "iot-prd/iotsupport-db, and proves that the Secret changed. It records the rotation "
+            "on this marker leaf, restarts every workload that reads the Secret. The commit goes "
+            "to prd, the branch production runs, and into main: no promotion is needed, and "
+            "nothing else of main goes along."
+        )
+
+    def test_where_main_is_at_prd_s_commit_both_end_on_the_rotator_s_with_no_merge(self):
+        world = promoted()
+        before = dict(world.secret()["data"])
+        assert world.executor().run() is Outcome.DONE, world.recorder.failures()
+        (commit,) = world.commits()
+        assert world.tip("main") == world.tip("prd") == commit["sha"]
+        value = world.keeper(commit)
+        assert VALUE.fullmatch(value)
+        assert (commit["parents"], commit["message"]) == ([HEAD], ROTATE)
+        assert commit["files"] == {
+            FILE: f'rotation_epoch = {{\n  "postgres" = "{value}"\n}}\n',
+            VALUES: "image: 1\n",
+        }
+        assert len(world.github.repos[REPO]) == 2  # no other commit was made
+        # What follows the commit is any stage's.
+        assert world.secret()["data"]["password"] == b64(f"SECRET-minted-{value}")
+        assert world.secret()["data"] != before and world.restarted("iotsupport")
+        assert state_of(world.bao, LEAF).stamps == {"password": "2026-10-05"}
+        details = finished(world)
+        sha = commit["sha"][:7]
+        assert details[COMMIT] == f"{sha}: postgres = {value} in {FILE} on prd, and in main"
+        assert details[SYNC] == f"{sha} synced by auto-sync: Synced"
+
+    def test_where_main_is_ahead_prd_gets_the_commit_alone_and_main_a_merge_of_that_keeper(self):
+        world = promoted(ahead=True)
+        waiting = world.github.head(REPO)
+        assert world.executor().run() is Outcome.DONE, world.recorder.failures()
+        commit, merge = world.github.head(REPO, "prd"), world.github.head(REPO)
+        value = world.keeper(commit)
+        assert (commit["parents"], commit["message"]) == ([HEAD], ROTATE)
+        assert commit["files"] == {
+            FILE: f'rotation_epoch = {{\n  "postgres" = "{value}"\n}}\n',
+            VALUES: "image: 1\n",
+        }
+        assert merge["parents"] == [waiting["sha"], commit["sha"]]
+        assert merge["message"] == 'merge "rotate postgres" into main (secret-rotator)'
+        assert merge["files"] == waiting["files"] | {
+            FILE: "# Written by the secret rotator.\nrotation_epoch = {\n"
+            f'  "postgres" = "{value}"\n  "s3"       = "2026-10-04T00:00:00Z"\n}}\n'
+        }
+        assert world.secret()["data"]["password"] == b64(f"SECRET-minted-{value}")
+
+    @pytest.mark.parametrize("ahead", [False, True])
+    def test_at_no_moment_of_a_rotation_has_prd_a_commit_main_lacks(self, ahead):
+        world = promoted(ahead=ahead)
+        assert world.executor().run() is Outcome.DONE, world.recorder.failures()
+        assert world.stray == []
+        assert moves(world) == [("main", world.tip("main")), ("prd", world.tip("prd"))]
+
+    def test_an_upstream_app_s_hook_source_that_follows_prd_is_committed_there_too(self):
+        world = promoted(upstream=True)
+        assert world.executor().run() is Outcome.DONE, world.recorder.failures()
+        assert world.tip("prd") == world.tip("main") == world.rotations()[0]["sha"]
+
+    @pytest.mark.parametrize(
+        ("on_main", "on_prd", "named"),
+        [
+            (0, 1, "{} by hand 0"),  # prd is main and more
+            (1, 2, "{} by hand 0, {} by hand 1"),  # each has what the other lacks
+            (1, 7, ", ".join(f"{{}} by hand {n}" for n in range(5)) + " and 2 more"),
+        ],
+    )
+    def test_a_prd_with_commits_main_lacks_fails_before_the_commit_and_names_them(
+        self, on_main, on_prd, named
+    ):
+        world = promoted()
+        for n in range(on_main):
+            world.github.push(REPO, VALUES, f"image: main {n}\n")
+        theirs = [
+            world.github.push(REPO, VALUES, f"image: {n}\n", f"by hand {n}\n\nA body.", "prd")[:7]
+            for n in range(on_prd)
+        ]
+        tips = world.tip("main"), world.tip("prd")
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        assert world.failure().error == (
+            f"pvginkel/IotDeploy: main lacks what prd has: {named.format(*theirs)}"
+        )
+        assert moves(world) == [] and (world.tip("main"), world.tip("prd")) == tips
+        assert executor.abort() is Outcome.CANCELLED
+
+    @pytest.mark.parametrize(
+        ("branch", "why"),
+        [
+            ("prd", ": no promotion has brought the keeper's wiring there yet"),
+            ("main", ""),
+        ],
+    )
+    def test_a_keeper_file_one_of_the_two_lacks_fails_it_before_its_commit(self, branch, why):
+        world = promoted(ahead=True)
+        files = dict(world.github.head(REPO, branch)["files"])
+        del files[FILE]
+        world.github.head(REPO, branch)["files"] = files
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        assert world.failure().error == f"pvginkel/IotDeploy has no {FILE} on {branch}{why}"
+        assert moves(world) == [] and world.rotations("main") == []
+        assert executor.abort() is Outcome.CANCELLED
+
+    def test_a_value_on_prd_the_new_one_does_not_sort_after_fails_it_before_its_commit(self):
+        world = promoted(text='rotation_epoch = {\n  "postgres" = "2099-01-01T00:00:00Z"\n}\n')
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        assert world.failure().error == (
+            f"pvginkel/IotDeploy {FILE} on prd holds postgres = 2099-01-01T00:00:00Z, which does "
+            "not sort before the new 2026-10-05T02:00:01Z: a value it held re-mints nothing"
+        )
+        assert moves(world) == [] and executor.abort() is Outcome.CANCELLED
+
+    def test_a_newer_value_that_waits_on_main_stays_there(self):
+        world = promoted()
+        theirs = 'rotation_epoch = {\n  "postgres" = "2026-12-01T00:00:00Z"\n}\n'
+        world.github.push(REPO, FILE, theirs)
+        assert world.executor().run() is Outcome.DONE, world.recorder.failures()
+        assert world.github.head(REPO)["files"][FILE] == theirs
+        assert VALUE.fullmatch(world.keeper(world.github.head(REPO, "prd")))
+
+
+class TestWhereAPromotedCommitStops:
+    def again(self, world, other):
+        """Runs the stopped plan again an hour later, in another process or the same one."""
+        start = START + datetime.timedelta(hours=1)
+        if other:
+            return world.resumed(start).run()
+        plan = world.plan(derived=flight_of(world.bao, LEAF).derived)
+        return world.executor(plan, start).run()
+
+    @pytest.mark.parametrize(
+        ("request_", "status"),
+        [
+            (("GET", f"{GIT}/ref/heads/prd"), 404),  # as for a token without the repository
+            (("GET", f"{GIT}/ref/heads/main"), 502),
+            (("GET", f"/repos/{REPO}/contents/{FILE}"), 502),
+            (("GET", f"{GIT}/commits/{HEAD}"), 502),
+            (("POST", f"{GIT}/trees"), 502),
+            (MAKE, 502),
+            (MOVE_MAIN, 403),
+            (MOVE_MAIN, 422),  # no other move: main is where it was
+        ],
+    )
+    def test_before_main_has_the_commit_nothing_changed_and_the_plan_is_rolled_back(
+        self, request_, status
+    ):
+        world = promoted(ahead=True)
+        tips = world.tip("main"), world.tip("prd")
+        world.github.refused[request_] = status
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        method, path = request_
+        assert world.failure().error == f"{method} {path}: HTTP {status}: Refused"
+        assert (world.tip("main"), world.tip("prd")) == tips
+        assert executor.abort() is Outcome.CANCELLED
+        assert flight_of(world.bao, LEAF) is None
+
+    @pytest.mark.parametrize("did", [False, True])
+    def test_a_move_of_main_whose_answer_is_lost_counts_as_landed(self, did):
+        world = promoted(ahead=True)
+        if did:
+            world.github.lost.add(MOVE_MAIN)
+        else:
+            world.github.refused[MOVE_MAIN] = 502
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        assert world.failure().error.startswith(f"PATCH {MOVE_MAIN[1]}: HTTP 502")
+        assert len(world.rotations("main")) == did and world.tip("prd") == HEAD
+        with pytest.raises(AbortRefused, match=NO_UNDO):
+            executor.abort()
+        world.github.lost.clear()
+        world.github.refused.clear()
+        assert self.again(world, other=True) is Outcome.DONE, world.recorder.failures()
+        assert world.stray == [] and len(world.rotations("prd")) == 1
+
+    @pytest.mark.parametrize("other", [False, True])
+    @pytest.mark.parametrize("ahead", [False, True])
+    @pytest.mark.parametrize("status", [403, 422, 502])
+    def test_once_main_has_it_the_plan_stays_stopped_and_a_later_run_gets_through(
+        self, status, ahead, other
+    ):
+        world = promoted(ahead=ahead)
+        world.github.refused[MOVE_PRD] = status
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        (first,) = world.rotations("main")
+        assert world.failure().step.id == COMMIT and world.failure().error == (
+            f"pvginkel/IotDeploy: main has the commit {first['sha'][:7]}, which prd was not seen "
+            f"to take: PATCH {MOVE_PRD[1]}: HTTP {status}: Refused"
+        )
+        assert world.tip("prd") == HEAD and world.stray == []
+        with pytest.raises(AbortRefused, match=NO_UNDO):
+            executor.abort()
+        world.github.refused.clear()
+        assert self.again(world, other) is Outcome.DONE, world.recorder.failures()
+        # Afresh on prd's tip, with the newer value of the two on main.
+        (fresh,) = world.rotations("prd")
+        assert fresh["parents"] == [HEAD] and world.tip("prd") == fresh["sha"]
+        assert world.rotations("main") == [first, fresh]
+        assert world.keeper(first) < world.keeper(fresh) == world.keeper(world.github.head(REPO))
+        assert world.secret()["data"]["password"] == b64(f"SECRET-minted-{world.keeper(fresh)}")
+        assert world.stray == []
+
+    def test_a_promotion_before_the_later_run_took_the_commit_along(self):
+        world = promoted(ahead=True)
+        world.github.refused[MOVE_PRD] = 502
+        assert world.executor().run() is Outcome.FAILED
+        world.github.refused.clear()
+        world.github.move(REPO, "prd", world.tip("main"))
+        promotion = world.tip("prd")
+        assert self.again(world, other=True) is Outcome.DONE, world.recorder.failures()
+        first, fresh = world.rotations("prd")
+        assert fresh["parents"] == [promotion]
+        # main was at that promotion, so it has no merge that waits for the next.
+        assert world.tip("main") == world.tip("prd") == fresh["sha"]
+        assert world.keeper(first) < world.keeper(fresh) and world.stray == []
+
+    def test_a_move_of_prd_whose_answer_is_lost_is_past_the_commit(self):
+        world = promoted()
+        world.github.lost.add(MOVE_PRD)
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        (first,) = world.rotations("prd")
+        with pytest.raises(AbortRefused, match=NO_UNDO):
+            executor.abort()
+        world.github.lost.clear()
+        assert self.again(world, other=False) is Outcome.DONE, world.recorder.failures()
+        assert world.rotations("prd")[-1]["parents"] == [first["sha"]] and world.stray == []
+
+    @pytest.mark.parametrize("ahead", [False, True])
+    @pytest.mark.parametrize("moment", [MAKE, MOVE_MAIN])
+    def test_a_push_to_main_meanwhile_is_read_again_and_kept(self, moment, ahead):
+        world = promoted(ahead=ahead)
+        theirs = []
+
+        def push(repo):
+            theirs.append(world.github.push(repo, VALUES, "image: 3\n", "their pin"))
+
+        world.github.meanwhile[moment] = [push]
+        assert world.executor().run() is Outcome.DONE, world.recorder.failures()
+        (commit,) = world.rotations("main")
+        merge = world.github.head(REPO)
+        assert merge["parents"] == [*theirs, commit["sha"]]
+        assert merge["files"][VALUES] == "image: 3\n"
+        assert world.tip("prd") == commit["sha"] and commit["parents"] == [HEAD]
+        assert commit["files"][VALUES] == "image: 1\n" and world.stray == []
+        told = [e.detail for e in progress(world) if e.step.id == COMMIT]
+        assert told == ["main moved meanwhile: reading it again"]
+
+    def test_a_main_that_moves_under_every_try_did_not_land(self):
+        world = promoted()
+        world.github.meanwhile[MOVE_MAIN] = [
+            lambda repo, n=n: world.github.push(repo, VALUES, f"image: {n}\n", "their pin")
+            for n in range(CONFLICT_TRIES)
+        ]
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        assert world.failure().error == (
+            f"main or prd of pvginkel/IotDeploy moved under each of {CONFLICT_TRIES} tries"
+        )
+        assert [c["message"] for c in world.commits()] == ["their pin"] * CONFLICT_TRIES
+        assert world.tip("prd") == HEAD and executor.abort() is Outcome.CANCELLED
+
+    @pytest.mark.parametrize("ahead", [False, True])
+    def test_a_promotion_meanwhile_that_took_the_commit_along_lands_it(self, ahead):
+        world = promoted(ahead=ahead)
+        world.github.meanwhile[MOVE_PRD] = [
+            lambda repo: world.github.move(repo, "prd", world.github.push(repo, VALUES, "3\n"))
+        ]
+        assert world.executor().run() is Outcome.DONE, world.recorder.failures()
+        (commit,) = world.rotations("main")
+        assert world.tip("prd") == world.tip("main") != commit["sha"]
+        assert finished(world)[COMMIT].startswith(commit["sha"][:7])
+        assert finished(world)[SYNC].startswith(world.tip("prd")[:7])
+        assert world.secret()["data"]["password"] == b64(f"SECRET-minted-{world.keeper(commit)}")
+
+    def test_a_promotion_meanwhile_without_the_commit_starts_it_over_from_the_new_tip(self):
+        world = promoted(ahead=True)
+        waiting = world.tip("main")
+        world.github.meanwhile[MOVE_MAIN] = [lambda repo: world.github.move(repo, "prd", waiting)]
+        assert world.executor().run() is Outcome.DONE, world.recorder.failures()
+        first, fresh = world.rotations("main")
+        assert (first["parents"], fresh["parents"]) == ([HEAD], [waiting])
+        assert world.rotations("prd") == [fresh] and world.tip("prd") == fresh["sha"]
+        assert fresh["files"][VALUES] == "image: 2\n" and world.stray == []
+        value = world.keeper(fresh)
+        assert world.keeper(world.github.head(REPO)) == value
+        assert world.secret()["data"]["password"] == b64(f"SECRET-minted-{value}")
+        told = [e.detail for e in progress(world) if e.step.id == COMMIT]
+        assert told == ["prd moved meanwhile: reading it again"]
+
+    def test_a_promotion_that_takes_an_earlier_try_s_commit_along_lands_that_one(self):
+        world = promoted(ahead=True)
+        waiting = world.tip("main")
+        world.github.meanwhile = {
+            MOVE_MAIN: [lambda repo: world.github.move(repo, "prd", waiting)],
+            # The second try's move of prd, overtaken by a promotion of what the first left on main.
+            MOVE_PRD: [
+                lambda repo: None,
+                lambda repo: world.github.move(repo, "prd", world.github.log(repo)[-2]["sha"]),
+            ],
+        }
+        assert world.executor().run() is Outcome.DONE, world.recorder.failures()
+        first, _ = world.rotations("main")
+        assert world.rotations("prd") == [first] and world.stray == []
+        assert finished(world)[COMMIT].startswith(first["sha"][:7])
+
+    def test_a_prd_that_moves_under_every_try_has_landed_on_main(self):
+        world = promoted()
+        waiting = [
+            world.github.push(REPO, VALUES, f"image: {n + 2}\n") for n in range(CONFLICT_TRIES)
+        ]
+        world.github.meanwhile[MOVE_PRD] = [
+            lambda repo, sha=sha: world.github.move(repo, "prd", sha) for sha in waiting
+        ]
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        *_, last = made = world.rotations("main")
+        assert len(made) == CONFLICT_TRIES and world.failure().error == (
+            f"pvginkel/IotDeploy: main has the commit {last['sha'][:7]}, which prd was not seen to "
+            f"take: main or prd of pvginkel/IotDeploy moved under each of {CONFLICT_TRIES} tries"
+        )
+        assert world.rotations("prd") == [] and world.stray == []
+        with pytest.raises(AbortRefused, match=NO_UNDO):
+            executor.abort()
+
+    def test_what_fails_a_try_after_one_that_reached_main_has_landed(self):
+        world = promoted(ahead=True)
+        waiting = world.tip("main")
+
+        def promote(repo):
+            world.github.move(repo, "prd", waiting)
+            world.github.refused["POST", f"{GIT}/trees"] = 503
+
+        world.github.meanwhile[MOVE_PRD] = [promote]
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        assert world.failure().error.endswith(f"POST {GIT}/trees: HTTP 503: Refused")
+        with pytest.raises(AbortRefused, match=NO_UNDO):
+            executor.abort()
+
+    def test_after_prd_was_moved_back_by_hand_the_next_rotation_finds_main_ahead(self):
+        world = promoted()
+        assert world.executor().run() is Outcome.DONE, world.recorder.failures()
+        world.github.move(REPO, "prd", HEAD)
+        (first,) = world.rotations("main")
+        later = world.executor(start=START + datetime.timedelta(days=1))
+        assert later.run() is Outcome.DONE, world.recorder.failures()
+        (fresh,) = world.rotations("prd")
+        assert fresh["parents"] == [HEAD] and world.rotations("main") == [first, fresh]
+        assert world.keeper(world.github.head(REPO)) == world.keeper(fresh)
+        assert world.stray == []
+
+
+def test_what_lands_the_commit_takes_both_branches_as_given():
+    fake = FakeGitHub()
+    fake.repo(REPO, {FILE: EMPTY}, sha=HEAD)
+    fake.branches[REPO] |= {"try-prd": HEAD, "try-main": HEAD}
+    fake.push(REPO, VALUES, "image: 2\n", branch="try-main")
+    github = fake.github()
+    github.authenticate(CONTENTS_TOKEN)
+    stage = Promoted(github, REPO, FILE, branch="try-prd", main="try-main")
+    sha = stage.rotate("postgres", "2026-10-05T02:00:01Z", print)
+    assert fake.head(REPO, "try-prd")["sha"] == sha and fake.head(REPO)["sha"] == HEAD
+    assert sha in fake.history(REPO, fake.head(REPO, "try-main")["sha"])
 
 
 class TestTheProof:
@@ -557,8 +991,11 @@ class TestTheProof:
             "wire the keeper",
         ]
 
-    def test_another_process_past_the_commit_commits_afresh_before_it_proves_anything(self):
-        world = World()
+    @pytest.mark.parametrize("follows", ["main", "prd"])
+    def test_another_process_past_the_commit_commits_afresh_before_it_proves_anything(
+        self, follows
+    ):
+        world = World(follows=follows)
         world.cluster.sync_failing[APP] = "one or more synchronization tasks completed"
         executor = world.executor()
         assert executor.run() is Outcome.FAILED

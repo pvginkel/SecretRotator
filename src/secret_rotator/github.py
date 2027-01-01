@@ -1,8 +1,9 @@
 """GitHub's REST API, as much of it as the rotator uses: a repository hook's config, its pings and
 its deliveries for the github.webhook step, under the token rotator/github holds; a file's contents,
 a commit of a new text over it, and how two commits compare for the steps that commit a file
-(githubsteps.Commit), under the token their plan names. No request or error carries the token or a
-hook's secret."""
+(githubsteps.Commit), under the token their plan names; and a commit made on no branch and a branch
+moved forward to it, for a step that puts one commit on two branches. No request or error carries
+the token or a hook's secret."""
 
 import base64
 import datetime
@@ -10,13 +11,14 @@ import json
 import re
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from secret_rotator import exchange
 
 ADDR = "https://api.github.com"
 VERSION = "2022-11-28"  # the X-GitHub-Api-Version the client is written against
 PAGE = 100  # deliveries per page, GitHub's maximum
+NAMED = 5  # the commits a comparison names at most
 NEXT = re.compile(r'<([^>]+)>;\s*rel="next"')
 
 
@@ -102,11 +104,12 @@ class GitHub:
     def redeliver(self, repo: str, hook: int, delivery: int) -> None:
         self.call("POST", f"/repos/{repo}/hooks/{hook}/deliveries/{delivery}/attempts")
 
-    def contents(self, repo: str, path: str, branch: str) -> tuple[str, str] | None:
-        """A file's text on the branch and its blob's SHA; None when the branch has no such file."""
+    def contents(self, repo: str, path: str, ref: str) -> tuple[str, str] | None:
+        """A file's text and its blob's SHA on a branch or at a commit; None when there is no such
+        file."""
         quoted = urllib.parse.quote(path)
         try:
-            doc, _ = self.call("GET", f"/repos/{repo}/contents/{quoted}?ref={branch}")
+            doc, _ = self.call("GET", f"/repos/{repo}/contents/{quoted}?ref={ref}")
         except GitHubError as e:
             if e.status == 404:
                 return None
@@ -131,3 +134,34 @@ class GitHub:
         """How head stands to base: identical, ahead (it has base), behind or diverged."""
         doc, _ = self.call("GET", f"/repos/{repo}/compare/{base}...{head}?per_page=1")
         return doc["status"]
+
+    def lacking(self, repo: str, base: str, head: str) -> tuple[int, list[str]]:
+        """What base lacks of head: how many commits, and the oldest NAMED of them, each as
+        `<short SHA> <subject>`."""
+        doc, _ = self.call("GET", f"/repos/{repo}/compare/{base}...{head}?per_page={NAMED}")
+        named = [(c["sha"][:7], c["commit"]["message"].partition("\n")[0]) for c in doc["commits"]]
+        return doc["ahead_by"], [f"{sha} {subject}" for sha, subject in named]
+
+    def tip(self, repo: str, branch: str) -> str:
+        """The SHA of the commit the branch is at."""
+        doc, _ = self.call("GET", f"/repos/{repo}/git/ref/heads/{branch}")
+        return doc["object"]["sha"]
+
+    def commit_over(
+        self, repo: str, parents: Sequence[str], path: str, text: str, message: str
+    ) -> str:
+        """Makes a commit with the parents, its files the first one's with the file's new text; its
+        SHA. No branch has it until one is moved to it (move)."""
+        over, _ = self.call("GET", f"/repos/{repo}/git/commits/{parents[0]}")
+        file = {"path": path, "mode": "100644", "type": "blob", "content": text}
+        tree = {"base_tree": over["tree"]["sha"], "tree": [file]}
+        made, _ = self.call("POST", f"/repos/{repo}/git/trees", tree)
+        body = {"message": message, "tree": made["sha"], "parents": list(parents)}
+        doc, _ = self.call("POST", f"/repos/{repo}/git/commits", body)
+        return doc["sha"]
+
+    def move(self, repo: str, branch: str, sha: str) -> None:
+        """Moves the branch forward to the commit, never by force: GitHub answers 422 when the
+        branch is at a commit that one does not descend from, as after somebody else's push."""
+        body = {"sha": sha, "force": False}
+        self.call("PATCH", f"/repos/{repo}/git/refs/heads/{branch}", body)

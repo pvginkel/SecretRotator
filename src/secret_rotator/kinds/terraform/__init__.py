@@ -6,14 +6,26 @@ Its plan commits the keeper to config/<stage>/rotation.tfvars in the app's direc
 repo (its root where the marker names none), waits for the Application's sync of a revision that
 contains the commit, proves that the Secret Terraform writes changed, rewrites the marker, restarts
 every workload whose pod template reads that Secret, and activates. Where none does, the sync
-judges the Application Healthy. With no operator step it runs at night. Nothing undoes the commit,
-since the value it replaced mints a third credential: a plan that fails past it stops for
-`secret-rotator run <leaf>`."""
+judges the Application Healthy. With no operator step it runs at night.
+
+The commit goes to main. For a stage whose Application follows prd, which a promotion moves, it goes
+to prd and into main: that one commit reaches production without a promotion, and nothing else of
+main does. Nothing undoes it, since the value it replaced mints a third credential: a plan that
+fails past it stops for `secret-rotator run <leaf>`."""
 
 import re
 from collections.abc import Mapping
 
-from secret_rotator.kinds.terraform.steps import CommitKeeper, Keeper, Made, ProveRemint
+from secret_rotator.cluster import APPLICATIONS, Cluster
+from secret_rotator.githubsteps import BRANCH
+from secret_rotator.kinds.terraform.steps import (
+    PROMOTED,
+    CommitKeeper,
+    Keeper,
+    Made,
+    ProveRemint,
+    followed,
+)
 from secret_rotator.model import Step
 from secret_rotator.plan import PlanContext, PlanError, Target
 
@@ -41,6 +53,8 @@ class Terraform:
         # The commits this process made, by SHA, with the fingerprint of the Secret before each:
         # the proof's memory, held nowhere but in the process (ruling F1).
         self.made: dict[str, Made] = {}
+        # The Applications that follow prd, as the last plan of each read it: its description's.
+        self.promoted: set[str] = set()
 
     def args_problems(self, args: Mapping) -> list[str]:
         problems = [f"{k}: not one of terraform's {', '.join(ARGS)}" for k in args if k not in ARGS]
@@ -62,6 +76,12 @@ class Terraform:
     def description(self, leaf: Target) -> str:
         keeper = keeper_of(leaf)
         where = f" ({keeper.path}/)" if keeper.path else ""
+        promoted = (
+            f" The commit goes to {PROMOTED}, the branch production runs, and into {BRANCH}: no "
+            f"promotion is needed, and nothing else of {BRANCH} goes along."
+            if keeper.app in self.promoted
+            else ""
+        )
         activates = " and activates what reads it" if leaf.activates else ""
         confirm = " You confirm what only you can do." if leaf.confirms else ""
         return (
@@ -69,7 +89,7 @@ class Terraform:
             f"CD to sync {keeper.app}, whose PreSync hook's Terraform re-mints the credential into "
             f"Secret {keeper.secret}, and proves that the Secret changed. It records the rotation "
             f"on this marker leaf, restarts every workload that reads the Secret{activates}."
-            f"{confirm}"
+            f"{promoted}{confirm}"
         )
 
     def plan(self, leaf: Target, ctx: PlanContext) -> list[Step]:
@@ -83,6 +103,7 @@ class Terraform:
                 f"{keeper.secret} on the cluster, which an offline plan without a snapshot does "
                 f"not reach"
             )
+        self._read(cluster, keeper.app)
         commit = CommitKeeper(ctx.steps.github, cluster, self.made, keeper)
         restarts = ctx.steps.rollout_readers(keeper.secret)
         (sync,) = ctx.steps.argocd_sync(keeper.app, commit, healthy=not restarts)
@@ -95,3 +116,11 @@ class Terraform:
             *restarts,
             *ctx.steps.activate(),
         ]
+
+    def _read(self, cluster: Cluster, app: str) -> None:
+        """Whether the Application follows prd, for the description; a snapshot holds none."""
+        application = cluster.kube.get(f"{APPLICATIONS}/{app}") if cluster.kube else None
+        if application is not None and followed(application) == PROMOTED:
+            self.promoted.add(app)
+        else:
+            self.promoted.discard(app)

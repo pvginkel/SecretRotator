@@ -259,7 +259,7 @@ class World:
 
     def messages(self):
         """The messages of the commits on main after the first."""
-        return [c["message"] for c in self.github.repos[REPO][1:]]
+        return [c["message"] for c in self.github.log(REPO)[1:]]
 
     def generation(self):
         deployment = self.cluster.get("deployments", "kubecoder-prd", "kubecoder-controller")

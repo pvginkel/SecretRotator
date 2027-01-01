@@ -5,10 +5,15 @@ page at a time with the next page's cursor in the Link header; and their redeliv
 is signed with the hook's secret when GitHub makes it, and the hook's receiver answers 200 when
 that is the secret it holds, else 401.
 
-Its repositories each have one branch, main, a line of commits: a file's contents at the head, a
-commit of a new text over the blob it held, answered 409 once the file is another, and how two
-commits compare. Hooks take TOKEN, rotator/github's, and repositories CONTENTS_TOKEN, the one a
-commit's plan names, as fine-grained tokens each scoped to its own."""
+Its repositories have commits, each with its parents, and branches at one of them, main first: a
+file's contents on a branch or at a commit, a commit of a new text on main over the blob it held,
+answered 409 once the file is another, and how two commits compare. A tree and a commit are made on
+no branch, and a branch moves to a commit, never by force, answered as GitHub answered each on
+2027-01-01: 422 `Update is not a fast forward` for a commit that does not descend from the branch's
+tip, `Reference cannot be updated` where another move of the branch came in the same moment, and
+`Object does not exist` or `Reference does not exist` where there is none. Hooks take TOKEN,
+rotator/github's, and repositories CONTENTS_TOKEN, the one a commit's plan names, as fine-grained
+tokens each scoped to its own."""
 
 import base64
 import datetime
@@ -42,6 +47,9 @@ HOOKS = re.compile(
 )
 CONTENTS = re.compile(r"/repos/([^/]+/[^/]+)/contents/(.+)")
 COMPARE = re.compile(r"/repos/([^/]+/[^/]+)/compare/([0-9a-f]+)\.\.\.([0-9a-f]+)")
+REF = re.compile(r"/repos/([^/]+/[^/]+)/git/(ref|refs)/heads/([^/]+)")
+TREES = re.compile(r"/repos/([^/]+/[^/]+)/git/(trees)")
+COMMITS = re.compile(r"/repos/([^/]+/[^/]+)/git/commits(?:/([0-9a-f]+))?")
 
 
 class FakeResponse(io.BytesIO):
@@ -78,10 +86,16 @@ class FakeGitHub:
         self.broken = {}  # (method, path) -> the OSError it raises
         self.refused = {}  # (method, path) -> the HTTP status it answers
         self.mangle = False  # a config PATCH also changes the hook's content_type
-        # repo -> its main branch's commits, oldest first: {"sha", "message", "files"}
+        self.lost = set()  # (method, path) of a request it does and answers 502
+        # repo -> its commits by SHA, in the order made: {"sha", "message", "files", "parents"}
         self.repos = {}
-        self.on_commit = []  # called with (repo, sha) after each commit
+        self.branches = {}  # repo -> the SHA each of its branches is at
+        self.trees = {}  # a tree's SHA -> its files
+        self.on_move = []  # called with (repo, branch, sha) after each move of a branch
         self.racing = []  # called with the repo, each once, as a commit arrives: a concurrent push
+        # (method, path) -> called with the repo, each once, as such a request to a repository
+        # arrives: what somebody else does in that moment
+        self.meanwhile = {}
 
     def github(self):
         return GitHub(opener=self, sleep=self.sleep, clock=self.clock)
@@ -136,23 +150,52 @@ class FakeGitHub:
 
     def repo(self, repo, files, *, sha):
         """A repository whose main holds the files, at its first commit."""
-        self.repos[repo] = [{"sha": sha, "message": "initial", "files": dict(files)}]
+        commit = {"sha": sha, "message": "initial", "files": dict(files), "parents": []}
+        self.repos[repo] = {sha: commit}
+        self.branches[repo] = {"main": sha}
 
-    def head(self, repo):
-        return self.repos[repo][-1]
+    def head(self, repo, branch="main"):
+        return self.repos[repo][self.branches[repo][branch]]
+
+    def log(self, repo, branch="main"):
+        """The branch's commits, oldest first: of a merge, the line of its first parent."""
+        line = [self.head(repo, branch)]
+        while line[-1]["parents"]:
+            line.append(self.repos[repo][line[-1]["parents"][0]])
+        return line[::-1]
+
+    def history(self, repo, sha):
+        """The commit and every one before it, by SHA."""
+        found, left = set(), [sha]
+        while left:
+            if (at := left.pop()) not in found:
+                found.add(at)
+                left += self.repos[repo][at]["parents"]
+        return found
 
     def file_at(self, repo, sha, path):
         """The file's text at the commit; None when it has none."""
-        return next(c for c in self.repos[repo] if c["sha"] == sha)["files"].get(path)
+        return self.repos[repo][sha]["files"].get(path)
 
-    def push(self, repo, path, text, message="a push"):
-        """A commit of the file's new text on main, as another writer's push; its SHA."""
-        files = self.head(repo)["files"] | {path: text}
-        commit = {"sha": blob(f"{len(self.repos[repo])}{message}{files}"), "message": message}
-        self.repos[repo].append(commit | {"files": files})
-        for event in self.on_commit:
-            event(repo, commit["sha"])
-        return commit["sha"]
+    def commit(self, repo, parents, files, message):
+        """A commit on no branch; its SHA."""
+        sha = blob(f"{len(self.repos[repo])}{message}{files}{parents}")
+        commit = {"sha": sha, "message": message, "files": files, "parents": list(parents)}
+        self.repos[repo][sha] = commit
+        return sha
+
+    def move(self, repo, branch, sha):
+        """The branch at the commit, wherever it was: a push, a promotion, or a move by hand."""
+        self.branches[repo][branch] = sha
+        for event in self.on_move:
+            event(repo, branch, sha)
+
+    def push(self, repo, path, text, message="a push", branch="main"):
+        """A commit of the file's new text on the branch, as another writer's push; its SHA."""
+        head = self.head(repo, branch)
+        sha = self.commit(repo, [head["sha"]], head["files"] | {path: text}, message)
+        self.move(repo, branch, sha)
+        return sha
 
     def __call__(self, req):
         url = urllib.parse.urlsplit(req.full_url)
@@ -166,11 +209,25 @@ class FakeGitHub:
         if (method, path) in self.refused:
             return self.error(self.refused[method, path], "Refused")
         bearer = req.get_header("Authorization")
-        for pattern, answer in ((CONTENTS, self.contents), (COMPARE, self.compare)):
+        for pattern, answer in (
+            (CONTENTS, self.contents),
+            (COMPARE, self.compare),
+            (REF, self.git_ref),
+            (TREES, self.git_tree),
+            (COMMITS, self.git_commit),
+        ):
             if found := pattern.fullmatch(path):
                 if bearer != f"Bearer {CONTENTS_TOKEN}" or found[1] not in self.repos:
                     return self.error(404 if bearer else 401, "Not Found")
-                return answer(method, found, query, body)
+                held = self.branches[found[1]].copy()
+                if self.meanwhile.get((method, path)):
+                    self.meanwhile[method, path].pop(0)(found[1])
+                if method == "PATCH" and self.branches[found[1]][found[3]] != held[found[3]]:
+                    return self.error(422, "Reference cannot be updated")
+                answered = answer(method, found, query, body)
+                if (method, path) in self.lost:
+                    return self.error(502, "Bad Gateway")
+                return answered
         if bearer != f"Bearer {TOKEN}":
             return self.error(401, "Bad credentials")
         found = HOOKS.fullmatch(path)
@@ -232,8 +289,8 @@ class FakeGitHub:
     def contents(self, method, found, query, body):
         repo, path = found[1], urllib.parse.unquote(found[2])
         if method == "GET":
-            assert query == {"ref": "main"}, query
-            text = self.head(repo)["files"].get(path)
+            sha = self.branches[repo].get(query["ref"], query["ref"])
+            text = self.file_at(repo, sha, path)
             if text is None:
                 return self.error(404, "Not Found")
             content = base64.b64encode(text.encode()).decode()
@@ -252,17 +309,66 @@ class FakeGitHub:
 
     def compare(self, method, found, query, body):
         assert method == "GET", method
-        shas = [c["sha"] for c in self.repos[found[1]]]
-        base, head = found[2], found[3]
-        if base not in shas or head not in shas:
+        repo, base, head = found[1], found[2], found[3]
+        if base not in self.repos[repo] or head not in self.repos[repo]:
             return self.error(404, "Not Found")
-        at = shas.index(head) - shas.index(base)
-        status = "identical" if at == 0 else "ahead" if at > 0 else "behind"
-        return self.json({"status": status, "ahead_by": max(at, 0), "behind_by": max(-at, 0)})
+        has, other = self.history(repo, head), self.history(repo, base)
+        ahead = [sha for sha in self.repos[repo] if sha in has - other]
+        behind = len(other - has)
+        status = ("diverged" if behind else "ahead") if ahead else "behind" if behind else None
+        listed = [
+            {"sha": sha, "commit": {"message": self.repos[repo][sha]["message"]}}
+            for sha in ahead[: int(query["per_page"])]
+        ]
+        counts = {"ahead_by": len(ahead), "behind_by": behind, "total_commits": len(ahead)}
+        return self.json({"status": status or "identical", "commits": listed} | counts)
+
+    def git_ref(self, method, found, query, body):
+        repo, branch = found[1], found[3]
+        branches = self.branches[repo]
+        if method == "GET":
+            assert found[2] == "ref", found[0]
+            if branch not in branches:
+                return self.error(404, "Not Found")
+        else:
+            assert (method, found[2], body["force"]) == ("PATCH", "refs", False), (found[0], body)
+            if branch not in branches:
+                return self.error(422, "Reference does not exist")
+            if body["sha"] not in self.repos[repo]:
+                return self.error(422, "Object does not exist")
+            if branches[branch] not in self.history(repo, body["sha"]):
+                return self.error(422, "Update is not a fast forward")
+            self.move(repo, branch, body["sha"])
+        object = {"sha": branches[branch], "type": "commit"}
+        return self.json({"ref": f"refs/heads/{branch}", "object": object})
+
+    def git_tree(self, method, found, query, body):
+        assert method == "POST", method
+        (file,) = body["tree"]
+        assert (file["mode"], file["type"]) == ("100644", "blob"), file
+        files = self.trees[body["base_tree"]] | {file["path"]: file["content"]}
+        return self.json({"sha": self.tree_of(files)}, 201)
+
+    def tree_of(self, files):
+        """The SHA of the tree with the files."""
+        sha = blob(f"tree{sorted(files.items())}")
+        self.trees[sha] = files
+        return sha
+
+    def git_commit(self, method, found, query, body):
+        repo, sha = found[1], found[2]
+        if method == "POST":
+            assert set(body["parents"]) <= set(self.repos[repo]), body["parents"]
+            sha = self.commit(repo, body["parents"], self.trees[body["tree"]], body["message"])
+        commit = self.repos[repo][sha]
+        doc = {"sha": commit["sha"], "message": commit["message"]}
+        doc |= {"tree": {"sha": self.tree_of(commit["files"])}}
+        doc |= {"parents": [{"sha": sha} for sha in commit["parents"]]}
+        return self.json(doc, 200 if method == "GET" else 201)
 
     @staticmethod
-    def json(doc):
-        return FakeResponse(200, json.dumps(doc).encode())
+    def json(doc, status=200):
+        return FakeResponse(status, json.dumps(doc).encode())
 
     @staticmethod
     def error(status, message):
