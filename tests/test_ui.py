@@ -488,8 +488,10 @@ async def test_buttons_carry_no_key_and_tab_reaches_them():
 async def test_a_click_selects_a_box_and_opens_it():
     app = app_of(world())
     async with app.run_test(size=SIZE) as pilot:
-        await settled(pilot)
         rid = f"{SEAL}#seal-key"
+        # The click is aimed where the box is now: the selected box above it must have opened
+        # out first, or it moves the box down under the pointer.
+        await until(pilot, lambda: app.box(FAILED).region.height > app.box(rid).region.height)
         await pilot.click(app.box(rid), offset=(5, 1))
         await until(pilot, lambda: in_box(app))  # a click opens the box, as ⏎ does
         assert app.selected == rid and app.focused.label.plain == "Done"  # an external key's
