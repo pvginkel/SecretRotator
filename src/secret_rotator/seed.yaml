@@ -137,15 +137,14 @@ eso/prd/electronics-inventory/prd/mouser:
   interval: 365d
   activate: auto
   notes: "ElectronicsInventory's Mouser Search API key (part-number and keyword search). Its account
-    isn't written down: it is the one whose API Hub shows a Search API key."
+    is in AnsibleSpecs secret-rotation/catalog.md."
 
 eso/prd/electronics-inventory/prd/openai:
   kind: manual
   args: {"type":"openai-api-key"}
   interval: 365d
   activate: auto
-  notes: "ElectronicsInventory's backend. Permissions All; its OpenAI project is in AnsibleSpecs
-    secret-rotation/catalog.md."
+  notes: "ElectronicsInventory's backend. In the OpenAI project 'Default project', permissions All."
 
 eso/prd/fieldnotes/prd/client-token-mcp:
   kind: random
@@ -254,8 +253,8 @@ eso/prd/intercom/prd/openai:
   args: {"type":"openai-api-key"}
   interval: 365d
   activate: auto
-  notes: "IntercomServer: the Realtime API and web search. Permissions All; its OpenAI project is in
-    AnsibleSpecs secret-rotation/catalog.md."
+  notes: "IntercomServer: the Realtime API and web search. In the OpenAI project 'AI assistant',
+    permissions All."
 
 eso/prd/iot/prd/app:
   kind: random
@@ -455,8 +454,8 @@ eso/prd/kubecoder/prd/catalog:
     openai-api-key:
       args: {"type":"openai-api-key"}
       notes: "The environments whose manifest asks for it (NewsFilter, ElectronicsInventory,
-        DesignAssistant), whose suites call the live API; the dev bag copies it. Permissions All;
-        its OpenAI project is in AnsibleSpecs secret-rotation/catalog.md."
+        DesignAssistant), whose suites call the live API; the dev bag copies it. In the OpenAI
+        project 'Dev', permissions All."
     pilot-dev-test-password:
       kind: external
       activate: none
@@ -565,8 +564,8 @@ eso/prd/newsfilter/prd/openai:
   args: {"type":"openai-api-key"}
   interval: 365d
   activate: none
-  notes: "The hourly newsfilter CronJob's article scorer. Permissions All; its OpenAI project is in
-    AnsibleSpecs secret-rotation/catalog.md."
+  notes: "The hourly newsfilter CronJob's article scorer. In the OpenAI project 'Default project',
+    permissions All."
 
 eso/prd/newsfilter/prd/telegram:
   kind: manual
@@ -780,10 +779,9 @@ eso/prd/recipe-import/prd/openai:
   args: {"type":"openai-api-key"}
   interval: 365d
   activate: auto
-  notes: "RecipeImportServer's own key, with which it reads a recipe page or photo. The OpenAI
-    project it is made in has to allow the models the server asks for (RecipeImportServer
-    backend/app/app_config.py). Permissions All; its OpenAI project is in AnsibleSpecs
-    secret-rotation/catalog.md."
+  notes: "RecipeImportServer's own key, with which it reads a recipe page or photo. In the OpenAI
+    project 'Default project', permissions All; the project has to allow the models the server asks
+    for (RecipeImportServer backend/app/app_config.py)."
 
 eso/prd/recipe-import/prd/trello:
   kind: manual
@@ -1016,7 +1014,7 @@ jenkins/openai-ci-cd:
   interval: 365d
   activate: none
   notes: "DesignAssistant's UAT deploy job (Jenkinsfile.deploy-uat), which regenerates the canon
-    derivatives. Permissions All; its OpenAI project is in AnsibleSpecs secret-rotation/catalog.md."
+    derivatives. In the OpenAI project 'CI/CD', permissions All."
 
 jenkins/recipe-import-android-keystore:
   kind: manual
