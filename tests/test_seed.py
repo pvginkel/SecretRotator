@@ -740,6 +740,23 @@ def test_every_scheduled_manual_key_names_the_type_the_catalog_gives_it(entries)
     assert [at for at, f in manual.items() if f.get("interval") == "never" and "args" in f] == []
 
 
+def test_an_ntfy_password_and_its_hash_lead_to_the_runbook_s_block_for_one_user(entries):
+    runbook = "Ansible docs/runbooks/notifications.md"
+    block = f"{runbook}#rotating-one-users-password"
+    notes = {key: fields["notes"] for key, fields in entries[NTFY_AUTH].items()}
+    assert {key for key, text in notes.items() if block in text} == {
+        "pvginkel-password",
+        "pvginkel-hash",
+        "mvdbovenkamp-password",
+        "mvdbovenkamp-hash",
+    }
+    assert {key for key, text in notes.items() if f"{runbook}#seeding-both-leaves" in text} == {
+        "bridge-hash",
+        "bridge-token",
+    }
+    assert block in TYPES["ntfy-password"].instructions
+
+
 def test_the_notifications_leaves_mint_their_tokens_and_hold_or_copy_the_bots_keys(entries):
     rollout = "k8s-rollout:notifications-prd/deployment/notifications"
     tokens = (

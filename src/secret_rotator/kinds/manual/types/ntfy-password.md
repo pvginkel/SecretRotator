@@ -5,14 +5,16 @@ shape:
   pattern: '[-_A-Za-z0-9]{24}'
 expires: false
 ---
-ntfy's auth config takes the user's bcrypt hash, never the password: the leaf keeps the hash
-beside the password (<user>-hash is derived from <user>-password with ntfy user hash), so a
-rotation of the password rewrites the hash with it.
+ntfy's auth config takes the user's bcrypt hash, never the password. The leaf keeps the hash beside
+the password as <user>-hash, and this plan doesn't write it: you do, in step 2, with the block in
+Ansible docs/runbooks/notifications.md#rotating-one-users-password. Do that section's step 1 first,
+which downloads ntfy's CLI for the block.
 
 1. Generate the new password:
    openssl rand -base64 18 | tr '+/' '-_'
-2. Hash it with ntfy user hash, which reads the password twice on stdin: the ntfy CLI is the one
-   the runbook the notes link downloads. Write the hash to the leaf's hash key before you enter
-   the password here: this plan's rollout restarts ntfy, which then takes the new hash.
-3. Enter the password here.
-4. Once this plan has finished, log in again with it wherever the notes say the user logs in.
+2. Write its hash with the block, before you enter the password here. The block asks for the
+   password off-screen and changes <user>-hash alone.
+3. Enter the same password here, right after step 2. This plan's rollout restarts ntfy, which then
+   takes the new password alone. Until it has, any other restart of ntfy locks the user out.
+4. Once this plan has finished, press Done on the box of <user>-hash.
+5. Log in again with the new password wherever the notes say the user logs in.

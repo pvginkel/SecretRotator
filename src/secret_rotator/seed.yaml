@@ -604,28 +604,29 @@ eso/prd/notifications/prd/ntfy-auth:
       kind: external
       activate: none
       notes: "The bcrypt hash of mvdbovenkamp-password, the form in which ntfy's auth config takes
-        that user's password. ntfy user hash makes it from mvdbovenkamp-password, and a new
-        mvdbovenkamp-password needs its hash here, written before that key's plan rolls ntfy
-        (Ansible docs/runbooks/notifications.md#seeding-both-leaves)."
+        that user's password. The two change together: the block in Ansible
+        docs/runbooks/notifications.md#rotating-one-users-password writes the new password's hash
+        here, then the password's plan restarts ntfy. Press Done here once that plan has finished."
     mvdbovenkamp-password:
       args: {"type":"ntfy-password"}
       notes: "The password of the ntfy user mvdbovenkamp, read-only on pilot-app-mvdbovenkamp:
         mvdbovenkamp's phone logs in with it at https://ntfy.webathome.org. ntfy takes only
-        mvdbovenkamp-hash: hash the new password into it first (Ansible
-        docs/runbooks/notifications.md#seeding-both-leaves). mvdbovenkamp then logs in again."
+        mvdbovenkamp-hash: hash the new password into it first, with the block in Ansible
+        docs/runbooks/notifications.md#rotating-one-users-password. mvdbovenkamp then logs in
+        again."
     pvginkel-hash:
       kind: external
       activate: none
       notes: "The bcrypt hash of pvginkel-password, the form in which ntfy's auth config takes the
-        operator's password. ntfy user hash makes it from pvginkel-password, and a new
-        pvginkel-password needs its hash here, written before that key's plan rolls ntfy (Ansible
-        docs/runbooks/notifications.md#seeding-both-leaves)."
+        operator's password. The two change together: the block in Ansible
+        docs/runbooks/notifications.md#rotating-one-users-password writes the new password's hash
+        here, then the password's plan restarts ntfy. Press Done here once that plan has finished."
     pvginkel-password:
       args: {"type":"ntfy-password"}
       notes: "The password of the ntfy user pvginkel, an admin: the phone and ntfy's web app log in
         with it at https://ntfy.webathome.org. ntfy takes only pvginkel-hash: hash the new password
-        into it before pasting it here (Ansible docs/runbooks/notifications.md#seeding-both-leaves).
-        The phone then logs in again."
+        into it first, with the block in Ansible
+        docs/runbooks/notifications.md#rotating-one-users-password. Both then log in again."
 
 # The keys without a kind of their own are the registrations' bearer tokens, but for those a person
 # pastes into the sender.
