@@ -41,8 +41,19 @@ Secret there, reach its apiserver with the dev write token the KubeCoder catalog
 container:
 
 ```sh
-ssh -t ansible@srviac "sudo iac -c 'secret-rotator run <leaf>'"
+ssh -t ansible@srviac "sudo iac -c 'secret-rotator plan <leaf>'"
 ```
+
+`run <path>` and `ui`, which wait on the operator, each run in a tmux session of their own on srviac.
+Ansible's `support/iac-agent/bin/` has a script for each:
+
+```sh
+ssh -t ansible@srviac secret-rotator-run <leaf>   # the session secret-rotator-run
+ssh -t ansible@srviac secret-rotator-ui           # the session secret-rotator
+```
+
+A lost SSH session leaves the command running there, and the same script reattaches to it: to the
+`run` that is there, whichever leaf it is given.
 
 Ansible's playbooks and the rotator's own `ssh` log in to hosts as `ansible` with
 `~/.ssh/id_ed25519_ansible`, which `iac-impl` writes from `kv/iac/ansible-ssh-key#private` when the
@@ -75,10 +86,6 @@ that hold the Ansible key from `ansible_key_always_up` and `ansible_key_may_be_o
 operator's own Linux account from `operator_password`. A host added to a group is in the next plan,
 with no edit here. A plan that goes by a group the inventory lacks, or by one it cannot read, cannot
 be built.
-
-The UI starts with `ssh -t ansible@srviac secret-rotator-ui` (Ansible `support/iac-agent/bin/`),
-which runs it in srviac's tmux session `secret-rotator`: a lost SSH session leaves the UI running
-there, and the same command reattaches to it.
 
 ## The backup
 
@@ -158,7 +165,8 @@ series `metrics.HELP` names.
   (`kvsteps`, `k8ssteps`, `argocdsteps`, `jenkinssteps`, `githubsteps`, `ansiblesteps`, `sshsteps`,
   `opsteps`), the start and shutdown of a VM that may be off and the PVE client they go through,
   which also runs a command in a VM through its guest agent (`vmsteps`), the reader of the Ansible
-  inventory (`inventory`), the reach of the dev cluster (`devcluster`) and the parsing of a
+  inventory (`inventory`), the reach of the dev cluster and the sync of an ExternalSecret there,
+  which waits until a dev that just booted takes the write (`devcluster`), the parsing of a
   kubeconfig (`kubeconfig`), the key file the rotator logs in as `ansible` with, which follows its
   leaf, and srviac's own copy of that key (`ansiblekey`), the nightly run (`nightly`), the backup
   (`backup`) and the rendering of srviac's `secrets.yaml` (`secretsfile`), the standing card, the
@@ -245,6 +253,6 @@ temporary files: without them the executor follows no leaf and the plan's `ssh.k
 real copy. `cli.main` has no such seam and always hands the real files, so a test through it must
 not run a plan that logs in as `ansible` with `iac/ansible-ssh-key` in its store: the `iac` sidecar
 shares the dev environment's `~/.ssh`.
-The UI's pilot tests (`test_ui`, `test_wizard`, `test_wizard_failure`, `test_filter`) drive the
-Textual app over the executor and the fake OpenBao, with `tests/sim.py`'s steps standing in for a
-vendor's side.
+The UI's pilot tests (`test_ui`, `test_wizard`, `test_wizard_failure`, `test_filter`,
+`test_ui_backup`) drive the Textual app over the executor and the fake OpenBao, with `tests/sim.py`'s
+steps standing in for a vendor's side.
