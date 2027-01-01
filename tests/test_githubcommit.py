@@ -4,9 +4,11 @@ commit landed commits nothing more, a push to the file meanwhile is read again a
 commit GitHub refused did not land. Its undo commits back the text the commit replaced; without one,
 a landed commit refuses Abort."""
 
+import base64
+
 import pytest
 from answers import garbled
-from fake_github import CONTENTS_TOKEN, FakeGitHub
+from fake_github import CONTENTS_TOKEN, FakeGitHub, blob
 from fixtures import compliant_store
 from plans import LEAF, Journal, RandomLike, Recorder, Tool, client, fake, lock, run_state
 
@@ -138,10 +140,16 @@ class TestACommit:
             "README.md": "readme\n",
         }
         assert world.details()[STEP] == f"{commit['sha'][:7]}: {PATH} committed to main"
-        assert [(m, p) for m, p, _, _ in world.github.requests] == [
-            ("GET", CONTENTS),
-            ("PUT", CONTENTS),
-            ("GET", CONTENTS),
+        put = {
+            "message": "rotate the Ansible SSH key (secret-rotator)",
+            "content": base64.b64encode(commit["files"][PATH].encode()).decode(),
+            "sha": blob(OLD),
+            "branch": "main",
+        }
+        assert world.github.requests == [
+            ("GET", CONTENTS, {"ref": "main"}, None),
+            ("PUT", CONTENTS, {}, put),
+            ("GET", CONTENTS, {"ref": "main"}, None),
         ]
         # The token is the plan's leaf's, read when the step runs; rotator/github is never read.
         assert ("GET", f"kv/data/{TOKEN_LEAF}") in [r[:2] for r in world.bao.requests]

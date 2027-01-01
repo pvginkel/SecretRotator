@@ -16,7 +16,7 @@ import re
 
 import pytest
 from fake_cluster import HEAD, FakeCluster, application, pod_spec, secret, snapshot, workload
-from fake_github import CONTENTS_TOKEN, FakeGitHub
+from fake_github import CONTENTS_TOKEN, FakeGitHub, blob
 from fixtures import annotated
 from plans import Recorder, client, fake_of, flight_of, lock, run_state, state_of
 
@@ -305,6 +305,25 @@ class TestARotation:
         # The fingerprints are the process's alone: not staged, not in the run state, not shown.
         written = json.dumps(world.bao.requests) + repr(world.recorder.events)
         assert digest(before) not in written and digest(dict(after)) not in written
+
+    def test_a_stage_that_follows_main_is_committed_through_the_contents_api_on_main_alone(self):
+        world = World()
+        assert world.executor().run() is Outcome.DONE, world.recorder.failures()
+        (commit,) = world.commits()
+        contents = f"/repos/{REPO}/contents/{FILE}"
+        put = {
+            "message": "rotate postgres (secret-rotator)",
+            "content": b64(commit["files"][FILE]),
+            "sha": blob(EMPTY),
+            "branch": "main",
+        }
+        assert world.github.requests == [
+            ("GET", contents, {"ref": "main"}, None),
+            ("PUT", contents, {}, put),
+            ("GET", contents, {"ref": "main"}, None),
+            # argocd.sync asks whether the revision Argo CD held before has the commit.
+            ("GET", f"/repos/{REPO}/compare/{commit['sha']}...{HEAD}", {"per_page": "1"}, None),
+        ]
 
     def test_the_file_keeps_its_other_keepers_and_comments_and_stays_canonical(self):
         text = '# Written by the secret rotator.\nrotation_epoch = {\n  s3 = "2026-09-21"\n}\n'
