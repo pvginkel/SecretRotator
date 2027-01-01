@@ -2,11 +2,11 @@
 seed's two leaves, whose user_id and user_key it rotates together: two entities, client.k8s and
 client.k8s-b, take turns. Its plans, which sync every ExternalSecret that reads the leaf before the
 proof whatever the leaf's activate, on dev also dev's own CSI readers through the dev write token,
-and on dev start srvk8sdev first when it is off; the runs, which re-key the entity the leaf does not
-hold with the caps of the one it holds and never touch the one it holds, through the guest agent of
-the first Ceph VM that answers, no key on a command line or in a text; a rotation the monitors'
-sessions block, which fails before any change naming the hosts; the failures and rollbacks; the
-night; and the keys, keyrings and hosts it makes and reads."""
+and on dev start srvk8sdev first when it is off and wait until dev takes a sync; the runs, which
+re-key the entity the leaf does not hold with the caps of the one it holds and never touch the one
+it holds, through the guest agent of the first Ceph VM that answers, no key on a command line or in
+a text; a rotation the monitors' sessions block, which fails before any change naming the hosts; the
+failures and rollbacks; the night; and the keys, keyrings and hosts it makes and reads."""
 
 import base64
 import copy
@@ -68,9 +68,13 @@ CSI = (
     "ceph-csi-rbd-prd/csi-rbd-secret",
     "ceph-csi-rbd-prd/csi-rbd-secret-user",
 )
+CSI_PATHS = [Ref(*es.split("/")).path for es in CSI]
+DRY_RUN = "?dryRun=All"
 HOOK = "argocd-hooks/argocd-hook-credentials"
 PRD_SYNCS = [f"eso.sync:{es}" for es in (HOOK, *CSI)]
 DEV_SYNCS = [f"eso.sync:dev:{es}" for es in CSI]
+# The patches of the four syncs once dev takes them: each a dry run, then the write itself.
+DEV_PATCHES = [f"{path}{dry}" for path in CSI_PATHS for dry in (DRY_RUN, "")]
 CEPH_VMS = (("srvceph1", 113, "pve1"), ("srvceph2", 114, "pve2"), ("srvceph3", 115, "pve"))
 BOOT = 180  # seconds srvk8sdev's apiserver and monitors take to answer once it is started
 NOWHERE = Path(__file__).parent / "no-such-host-vars"
@@ -115,11 +119,13 @@ class World:
     """The seed's store on the fake OpenBao, the leaf holding client.k8s and its key; the cluster's
     Ceph, which holds client.k8s with prd's caps; prd's readers on the fake prd cluster; on prd the
     Ceph VMs on their PVE nodes, each with its guest agent; on dev srvk8sdev on pve, running unless
-    off, whose monitors and apiserver answer BOOT seconds after a start; dev's CSI readers on the
-    fake dev cluster, reached with the dev write token the KubeCoder catalog holds."""
+    off, whose monitors and apiserver answer BOOT seconds after a start, and external-secrets'
+    webhook there `webhook` seconds after them; dev's CSI readers on the fake dev cluster, reached
+    with the dev write token the KubeCoder catalog holds."""
 
-    def __init__(self, leaf=PRD_LEAF, *, off=False, inventory=NOWHERE):
+    def __init__(self, leaf=PRD_LEAF, *, off=False, webhook=0, inventory=NOWHERE):
         self.leaf = leaf
+        self.webhook = webhook
         self.store = seed_store()
         self.cluster = FakeCluster(prd_objects())
         rw = token_secret(NS, RW_SECRET, RW)
@@ -150,6 +156,7 @@ class World:
 
     def answer(self):
         self.dev.off = False
+        self.dev.eso_webhook_up = self.dev.now + self.webhook
         self.ceph.up = True
 
     def halt(self):
@@ -598,8 +605,7 @@ class TestDev:
         assert (user, key) == ("k8s-b", world.ceph.key("client.k8s-b")) and aes(key)
         assert world.ceph.caps("client.k8s-b") == CAPS
         assert world.dev.syncs == 4 and world.cluster.syncs == 0
-        patched = [path for path, _ in world.dev.patches()]
-        assert patched == [Ref(*es.split("/")).path for es in CSI]
+        assert [path for path, _ in world.dev.patches()] == DEV_PATCHES
         assert set(world.dev.bearers) == {world.dev_token}
         assert world.dev.now >= BOOT
         assert not any(k in t for t in world.texts() for k in world.secrets())
@@ -634,6 +640,47 @@ class TestDev:
         assert world.dev.syncs == 8
         assert world.pve_cluster.commands() == [("pve", "start"), ("pve", "shutdown")] * 2
         assert world.vm.status == "stopped"
+
+    def test_after_a_boot_it_waits_until_dev_takes_a_write_of_an_external_secret(self):
+        world = World(DEV_LEAF, off=True, webhook=700)
+        assert world.run() is Outcome.DONE
+        assert world.held()[0] == "k8s-b" and world.dev.syncs == 4
+        assert world.dev.now >= BOOT + 700
+        patched = [path for path, _ in world.dev.patches()]
+        assert patched[-8:] == DEV_PATCHES and set(patched[:-8]) == {DEV_PATCHES[0]}
+        assert world.vm.status == "stopped"
+
+    def test_a_rollback_after_another_boot_waits_the_same_way(self):
+        world = World(DEV_LEAF, off=True, webhook=700)
+        world.ceph.fail[("--name", "client.k8s-b", "fsid")] = (13, "[errno 13] denied")
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        assert world.failure().step.id == PROVE
+        began = world.dev.now
+        assert executor.abort() is Outcome.ROLLED_BACK
+        assert world.dev.now >= began + BOOT + 700
+        assert world.held() == ("k8s", world.key) and world.dev.syncs == 8
+        assert world.vm.status == "stopped"
+
+    def test_a_dev_that_never_takes_the_write_fails_the_first_sync_which_did_not_land(self):
+        world = World(DEV_LEAF, off=True, webhook=10_000)
+        executor = world.executor()
+        assert executor.run() is Outcome.FAILED
+        assert (world.failure().step.id, world.failure().error) == (
+            DEV_SYNCS[0],
+            f"dev took no write of ExternalSecret {CSI[0]} within 15 min: PATCH "
+            f"{CSI_PATHS[0]}{DRY_RUN}: HTTP 500: failed calling webhook",
+        )
+        assert executor.abort() is Outcome.ROLLED_BACK
+        assert world.held() == ("k8s", world.key) and world.dev.syncs == 0
+        assert not any(action is Action.RERUN for _, _, action in world.recorder.lines())
+
+    def test_an_external_secret_dev_does_not_have_counts_as_synced(self):
+        world = World(DEV_LEAF, off=True, webhook=700)
+        del world.dev.objects["externalsecrets", *CSI[0].split("/")]
+        assert world.run() is Outcome.DONE
+        assert world.finished(DEV_SYNCS[0]) == "does not exist: nothing to sync, counted as done"
+        assert world.held()[0] == "k8s-b" and world.dev.syncs == 3
 
     def test_dev_s_ceph_does_not_answer_while_off_or_booting_and_answers_once_up(self):
         world = World(DEV_LEAF, off=True)

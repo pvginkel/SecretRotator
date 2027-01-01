@@ -1,14 +1,10 @@
 """The cephx kind's own steps (design §4.2: custom steps are the plugin's): cephx.mint and
-cephx.prove through Ceph's CLI in one of the cluster's Ceph VMs (ceph.py), and the eso.sync of an
-ExternalSecret on dev the plan names (Site.readers). A step on a Site on a VM that may be off names
-that VM (Step.vms). No detail or error they report carries a key; an entity names a key without
-being one."""
+cephx.prove through Ceph's CLI in one of the cluster's Ceph VMs (ceph.py). A step on a Site on a VM
+that may be off names that VM (Step.vms). No detail or error they report carries a key; an entity
+names a key without being one."""
 
 from pathlib import Path
 
-from secret_rotator.cluster import Cluster, Ref
-from secret_rotator.devcluster import Dev
-from secret_rotator.k8ssteps import EsoSync
 from secret_rotator.kinds.cephx.ceph import Ceph, keyring, new_key, where
 from secret_rotator.model import Context, Step, StepFailed, not_landed, value_name
 from secret_rotator.openbao import OpenBao
@@ -138,25 +134,3 @@ class Prove(CephStep):
         user, key = staged
         self.ceph.authenticates(f"client.{user}", key)
         return f"{self.site.cluster}'s monitors take client.{user}'s new key"
-
-
-class DevSync(Step):
-    """An eso.sync of an ExternalSecret on dev, through the dev write token the KubeCoder catalog
-    holds (devcluster), on srvk8sdev (Step.vms). A rollback re-runs it, as any eso.sync, once the
-    leaf is put back."""
-
-    type = EsoSync.type
-    mutates = True
-    activator = True
-
-    def __init__(self, reach: Dev, es: Ref):
-        super().__init__(f"eso.sync:{reach.name}:{es}", f"sync ExternalSecret {es} on {reach.name}")
-        self.reach = reach
-        self.es = es
-        self.vms = (reach.vm,)
-
-    def unanswered(self, bao: OpenBao) -> str | None:
-        return self.reach.unanswered(bao)
-
-    def run(self, ctx: Context) -> str:
-        return EsoSync(Cluster(self.reach.kube(ctx.bao)), self.es).run(ctx)

@@ -16,12 +16,11 @@ from dataclasses import dataclass
 
 from secret_rotator.ansiblesteps import Playbook
 from secret_rotator.cluster import Ref, SecretRef, Workload
-from secret_rotator.devcluster import DEV, Dev, connect
+from secret_rotator.devcluster import DEV, Dev, DevSync, connect
 from secret_rotator.kinds.approle.steps import (
     SECRET,
     DestroyOldAccessor,
     DevRollout,
-    DevSync,
     Held,
     K8sSecret,
     Login,
@@ -189,7 +188,7 @@ class AppRole:
             Login(role, secret),
             *deliver,
             *ctx.steps.write(),
-            *([DevRollout(dev, DEV_ESO), DevSync(dev, DEV_SYNCED)] if dev else []),
+            *([DevRollout(dev, DEV_ESO), DevSync(dev, DEV_SYNCED, required=True)] if dev else []),
             *ctx.steps.activate(),
             DestroyOldAccessor(role, who),
         ]

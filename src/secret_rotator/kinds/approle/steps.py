@@ -1,22 +1,22 @@
 """The approle kind's own steps (design §4.2: custom steps are the plugin's): approle.mint,
 approle.login, approle.k8s_secret and approle.destroy_old_accessor, through OpenBao's AppRole API
 with the rotator's token (its policy, design §8); and, for a Secret on the dev cluster, the
-k8s.rollout and the eso.sync there that prove what reads it logs in with the new secret_id. dev is
-reached with the dev write token the KubeCoder catalog holds (devcluster), and a step on it is on
-srvk8sdev (Step.vms). No detail or error they report carries a secret_id; an accessor names a
-secret_id without being one."""
+k8s.rollout there that, with the core's eso.sync after it, proves what reads it logs in with the new
+secret_id. dev is reached with the dev write token the KubeCoder catalog holds (devcluster), and a
+step on it is on srvk8sdev (Step.vms). No detail or error they report carries a secret_id; an
+accessor names a secret_id without being one."""
 
 import base64
 import datetime
 from collections.abc import Callable
 
-from secret_rotator.cluster import Cluster, Ref, SecretRef, Workload
+from secret_rotator.cluster import Cluster, SecretRef, Workload
 from secret_rotator.devcluster import Dev
-from secret_rotator.k8ssteps import FORCE_SYNC, EsoSync, K8sRollout
-from secret_rotator.kube import Kube, KubeError
-from secret_rotator.model import Context, Step, StepFailed, expiry_name, not_landed, wait
+from secret_rotator.k8ssteps import K8sRollout
+from secret_rotator.kube import Kube
+from secret_rotator.model import Context, Step, StepFailed, expiry_name
 from secret_rotator.openbao import OpenBao, OpenBaoError
-from secret_rotator.vmsteps import BOOT_BOUND, BOOT_POLL
+from secret_rotator.vmsteps import BOOT_BOUND
 
 # The plan's staging names beside its new secret_id's.
 OLD = "approle:old-accessor"  # the accessor the consumer held before; "" when it held none
@@ -306,53 +306,6 @@ class DevRollout(DevStep):
     def run(self, ctx: Context) -> str:
         cluster = Cluster(self.dev.kube(ctx.bao))
         return K8sRollout(cluster, self.workload, bound=BOOT_BOUND, required=True).run(ctx)
-
-
-class DevSync(DevStep):
-    """The eso.sync on dev of an ExternalSecret, which must exist: it proves that external-secrets
-    logs in with the new secret_id, and the old one ends after it. external-secrets' webhook must
-    answer for a write of an ExternalSecret, and just after a boot of dev it does not yet: the sync
-    waits until dev takes one, as a dry run. A failure before that reports that it did not land."""
-
-    type = EsoSync.type
-    mutates = True
-    activator = True
-    estimate = EsoSync.estimate
-
-    def __init__(self, dev: Dev, es: Ref):
-        super().__init__(
-            f"eso.sync:{dev.name}:{es}", f"sync ExternalSecret {es} on {dev.name}", dev
-        )
-        self.es = es
-
-    def _refused(self, kube: Kube) -> str | None:
-        """Why dev does not take a write of the ExternalSecret yet: the apiserver answers a webhook
-        that does not answer it with a 500. None when it takes one, or holds no such object."""
-        write = {"metadata": {"annotations": {FORCE_SYNC: "dry run"}}}
-        try:
-            kube.merge_patch(f"{self.es.path}?dryRun=All", write)
-        except KubeError as e:
-            if e.status == 404:
-                return None
-            if e.status is None or e.status < 500:
-                raise
-            return str(e)
-        return None
-
-    def run(self, ctx: Context) -> str:
-        try:
-            kube = self.dev.kube(ctx.bao)
-            wait(
-                kube,
-                ctx,
-                BOOT_BOUND,
-                BOOT_POLL,
-                lambda: self._refused(kube),
-                f"{self.dev.name} took no write of ExternalSecret {self.es}",
-            )
-        except Exception as e:
-            raise not_landed(e) from e
-        return EsoSync(Cluster(kube), self.es, required=True).run(ctx)
 
 
 class DestroyOldAccessor(Step):

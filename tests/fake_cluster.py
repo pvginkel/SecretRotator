@@ -8,7 +8,8 @@ the Application tracks, running the Application's PreSync hook where a test give
 auto-syncs a push to that branch; a multi-source Application's operations name one revision per
 source, its chart's pinned version and the deploy repo's commit. A merge patch that names a
 resourceVersion is refused with a 409 once the object's is another, and one sent as a dry run
-changes nothing.
+changes nothing. Every patch of an ExternalSecret, a dry run's too, asks external-secrets' webhook,
+and is refused with a 500 until that answers.
 
 The compliant cluster references every eso/prd/ leaf of fixtures.COMPLIANT but
 eso/prd/yt/prd/webhook, whose copy in jenkins/youtrack is its consumer, and holds the KubeCoder
@@ -428,6 +429,7 @@ class FakeCluster:
         self.eso_failing = set()  # "<ns>/<name>": its syncs fail at the provider
         self.stuck = set()  # "<ns>/<name>": its rollouts never get a pod Ready
         self.syncs = 0
+        self.eso_webhook_up = 0  # when external-secrets' webhook answers
         self.broken = {}  # (method, path) -> the OSError it raises
         self.pushgateway = FakePushgateway()
         self.static = {TOKEN}  # bearers it takes as the rotator without a token Secret
@@ -529,6 +531,8 @@ class FakeCluster:
         if version is not None and version != obj["metadata"].get("resourceVersion"):
             message = "the object has been modified"
             return self.answer(409, {"kind": "Status", "message": message})
+        if parts[5] == "externalsecrets" and self.now < self.eso_webhook_up:
+            return self.answer(500, {"kind": "Status", "message": "failed calling webhook"})
         if url.query:
             assert url.query == "dryRun=All", url.query
             return self.answer(200, merge(copy.deepcopy(obj), body))

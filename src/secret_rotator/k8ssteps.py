@@ -42,11 +42,19 @@ class EsoSync(Step):
             raise StepFailed(f"ExternalSecret {self.es} does not exist")
         return es
 
-    def run(self, ctx: Context) -> str:
+    def find(self) -> dict | None:
+        """The ExternalSecret as it is before the sync; None when it does not exist and need not."""
         es = self.cluster.kube.get(self.es.path)
+        if es is None and self.required:
+            raise StepFailed(f"ExternalSecret {self.es} does not exist", landed=False)
+        return es
+
+    def run(self, ctx: Context) -> str:
+        return self.sync(ctx, self.find())
+
+    def sync(self, ctx: Context, es: dict | None) -> str:
+        """Writes the annotation on what find() found, the step's one write, and waits."""
         if es is None:
-            if self.required:
-                raise StepFailed(f"ExternalSecret {self.es} does not exist", landed=False)
             return GONE.format("sync")
         before = (es.get("status") or {}).get("syncedResourceVersion")
         annotations = {"metadata": {"annotations": {FORCE_SYNC: _mark(ctx)}}}

@@ -1,6 +1,8 @@
 """The dev cluster as a step reaches it (devcluster; design R112): at the apiserver and CA the
 KubeCoder catalog's dev write kubeconfig names, with its token, by a client that trusts that CA
-alone; and whether dev answers, which it does also when it refuses."""
+alone; whether dev answers, which it does also when it refuses; and the eso.sync there, which waits
+until dev takes a write of the ExternalSecret and reports every failure before its own write as one
+that did not land."""
 
 import datetime
 import ssl
@@ -11,7 +13,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
-from plans import client
+from fake_cluster import externalsecret
+from plans import NOW, client
 from test_k8s_sa_token import (
     DEV_ADDR,
     DEV_WHAT,
@@ -23,8 +26,15 @@ from test_k8s_sa_token import (
     pem,
 )
 
-from secret_rotator.devcluster import Dev, connect
+from secret_rotator.cluster import Ref
+from secret_rotator.devcluster import Dev, DevSync, connect
+from secret_rotator.k8ssteps import EsoSync
+from secret_rotator.kube import KubeError
 from secret_rotator.model import StepFailed
+from secret_rotator.vmsteps import DEV_VM
+
+ES = Ref("app-prd", "app-token")
+DRY_RUN = f"{ES.path}?dryRun=All"
 
 
 def test_dev_is_reached_at_the_server_and_ca_of_the_catalog_s_dev_write_kubeconfig():
@@ -73,3 +83,97 @@ def test_dev_s_client_trusts_the_ca_its_kubeconfig_names_and_no_other():
     assert (kube.addr, kube.token) == (DEV_ADDR, "SECRET-dev-write")
     trusted = kube.open.keywords["context"].get_ca_certs()
     assert [c["subject"] for c in trusted] == [((("commonName", "microk8s dev"),),)]
+
+
+class Ctx:
+    def __init__(self, bao):
+        self.bao = client(bao)
+        self.now = NOW
+        self.progressed = []
+
+    def progress(self, detail):
+        self.progressed.append(detail)
+
+
+class TestDevSync:
+    """A sync on dev of one ExternalSecret, which dev holds unless a test takes it away."""
+
+    def world(self, **held):
+        world = World(**held)
+        world.dev.add("externalsecrets", externalsecret(ES.namespace, ES.name))
+        return world
+
+    def sync(self, world, **how):
+        return DevSync(Dev(world.connect), ES, **how)
+
+    def patches(self, world):
+        return [path for path, _ in world.dev.patches()]
+
+    def unlanded(self, world, **how):
+        """The error of a sync that fails, which reports that it did not land and wrote nothing."""
+        with pytest.raises(StepFailed) as e:
+            self.sync(world, **how).run(Ctx(world.bao))
+        assert not e.value.landed and ES.path not in self.patches(world)
+        return e.value.error
+
+    def test_it_is_an_activator_on_srvk8sdev_with_one_target(self):
+        world = World()
+        step = self.sync(world)
+        assert (step.id, step.title) == (
+            "eso.sync:dev:app-prd/app-token",
+            "sync ExternalSecret app-prd/app-token on dev",
+        )
+        assert step.mutates and step.activator and step.undo is None
+        assert (step.type, step.vms, step.estimate) == (EsoSync.type, (DEV_VM,), EsoSync.estimate)
+        assert step.unanswered(client(world.bao)) is None
+        world.dev.off = True
+        assert step.unanswered(client(world.bao)).startswith("dev does not answer")
+
+    def test_it_asks_with_a_dry_run_until_dev_takes_the_write_then_syncs(self):
+        world = self.world()
+        world.dev.eso_webhook_up = 25
+        ctx = Ctx(world.bao)
+        assert self.sync(world).run(ctx) == "synced, Ready"
+        assert self.patches(world) == [*[DRY_RUN] * 4, ES.path] and world.dev.syncs == 1
+        assert ctx.progressed[:3] == [f"PATCH {DRY_RUN}: HTTP 500: failed calling webhook"] * 3
+
+    def test_a_dev_that_does_not_take_it_within_15_minutes_fails_it_not_landed(self):
+        world = self.world()
+        world.dev.eso_webhook_up = 10_000
+        assert self.unlanded(world) == (
+            f"dev took no write of ExternalSecret app-prd/app-token within 15 min: PATCH "
+            f"{DRY_RUN}: HTTP 500: failed calling webhook"
+        )
+        assert 900 <= world.dev.now < 920
+
+    def test_one_dev_does_not_have_counts_as_done_unless_it_is_required(self):
+        world = World()
+        done = "does not exist: nothing to sync, counted as done"
+        assert self.sync(world).run(Ctx(world.bao)) == done
+        assert self.unlanded(world, required=True) == (
+            "ExternalSecret app-prd/app-token does not exist"
+        )
+        assert world.dev.now == 0
+
+    def test_every_failure_before_the_write_reports_that_it_did_not_land(self):
+        broken = self.world(held={DEV_WRITE_KEY: kubeconfig({"prd": "SECRET"})})
+        assert self.unlanded(broken) == f"{DEV_WHAT} holds a kubeconfig without cluster dev"
+        refused = self.world()
+        refused.dev.refused["PATCH", ES.path] = 403
+        assert self.unlanded(refused) == f"PATCH {DRY_RUN}: HTTP 403: no"
+        assert refused.dev.now == 0
+        unread = self.world()
+        unread.dev.refused["GET", ES.path] = 500
+        assert self.unlanded(unread) == f"GET {ES.path}: HTTP 500: no"
+
+    def test_a_failure_of_the_write_itself_may_have_landed(self):
+        world = self.world()
+        found = EsoSync.find
+
+        def lost(step):
+            world.dev.refused["PATCH", ES.path] = 500
+            return found(step)
+
+        with pytest.MonkeyPatch.context() as patch, pytest.raises(KubeError, match="HTTP 500"):
+            patch.setattr(EsoSync, "find", lost)
+            self.sync(world).run(Ctx(world.bao))

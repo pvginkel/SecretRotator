@@ -539,8 +539,7 @@ class TestTheRuns:
 
 class DevCluster(FakeCluster):
     """dev, whose external-secrets logs in to OpenBao with the secret_id its Secret held when its
-    pod started: a sync succeeds while that one is live. Its webhook answers for every write of an
-    ExternalSecret, a dry run's too: until it is up, the apiserver refuses the write with a 500."""
+    pod started: a sync succeeds while that one is live."""
 
     def __init__(self, bao):
         rw = token_secret(NS, RW_SECRET, RW)
@@ -576,9 +575,6 @@ class DevCluster(FakeCluster):
         self.eso_failing = {"/".join(DEV_ES)} if refused else set()
         super().eso_sync(es)
 
-    def webhook(self, up):
-        self.refused = {} if up else {("PATCH", DEV_ES_PATH): 500}
-
 
 class DevWorld(World):
     """World with dev on srvk8sdev, which runs on pve, off unless running: a start has its apiserver
@@ -610,8 +606,7 @@ class DevWorld(World):
     def answer(self):
         self.dev.off = False
         self.dev.start_eso()
-        self.dev.webhook(up=False)
-        self.dev.later(self.webhook, lambda: self.dev.webhook(up=True))
+        self.dev.eso_webhook_up = self.dev.now + self.webhook
 
     def halt(self):
         self.dev.off = True
@@ -802,7 +797,7 @@ class TestDev:
         assert world.failure() == (
             DEV_SYNC,
             f"dev took no write of ExternalSecret ceph-csi-rbd-prd/csi-rbd-secret within 15 min: "
-            f"PATCH {DEV_ES_PATH}?dryRun=All: HTTP 500: no",
+            f"PATCH {DEV_ES_PATH}?dryRun=All: HTTP 500: failed calling webhook",
         )
         assert executor.abort() is Outcome.ROLLED_BACK
         assert world.as_before() and world.reruns() == [DEV_ROLLOUT]
