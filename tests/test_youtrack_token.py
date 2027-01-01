@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 import pytest
+from answers import garbled
 from fake_cluster import FakeCluster, externalsecret, pod_spec, snapshot, workload
 from fake_hub import HUB, YOUTRACK, FakeHub, value_of
 from fixtures import edit
@@ -530,6 +531,17 @@ class TestTheRuns:
         assert executor.abort() is Outcome.CANCELLED
         assert requests_to(world, "DELETE", "token") == []
         assert world.hub.values() == world.initial
+
+    def test_a_mint_answered_with_no_json_has_landed(self):
+        world = World()
+        path = f"/hub/api/rest/users/{CLAUDE}/permanenttokens"
+        world.kind = YouTrackToken(garbled(world.hub, "POST", path))
+        executor = world.executor(FIELDNOTES)
+        assert executor.run() is Outcome.FAILED
+        assert world.failure().error == f"POST {path}: HTTP 200, not a JSON answer"
+        assert world.hub.minted == 1
+        assert executor.abort() is Outcome.ROLLED_BACK
+        assert world.held(FIELDNOTES) in world.initial
 
     def test_a_mint_whose_answer_carries_no_token_is_revoked_by_the_rollback(self):
         world = World()

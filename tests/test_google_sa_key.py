@@ -13,7 +13,7 @@ import urllib.error
 from pathlib import Path
 
 import pytest
-from answers import HTML, answering
+from answers import HTML, answering, garbled
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding
 from fake_cluster import FakeCluster, externalsecret, pod_spec, snapshot, workload
@@ -460,6 +460,19 @@ class TestTheRuns:
         world.google.lost["create"] = LOST
         executor = world.executor(CALENDAR)
         assert executor.run() is Outcome.FAILED
+        assert executor.abort() is Outcome.ROLLED_BACK
+        assert world.finished(MINT, Action.UNDO).startswith(
+            f"nothing to delete: the create sent at {SENT_AT} failed"
+        )
+        assert len(world.keys(CALENDAR) - world.initial[CALENDAR]) == 1
+        assert world.holding(CALENDAR) == world.made[CALENDAR]
+
+    def test_a_create_answered_with_no_json_rolls_back_saying_its_key_is_left(self):
+        world = World()
+        world.kind.google.open = garbled(world.google, "POST", keys_path(CALENDAR))
+        executor = world.executor(CALENDAR)
+        assert executor.run() is Outcome.FAILED
+        assert world.failure().error == f"POST {keys_path(CALENDAR)}: HTTP 200, not a JSON answer"
         assert executor.abort() is Outcome.ROLLED_BACK
         assert world.finished(MINT, Action.UNDO).startswith(
             f"nothing to delete: the create sent at {SENT_AT} failed"

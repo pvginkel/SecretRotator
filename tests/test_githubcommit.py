@@ -5,6 +5,7 @@ commit GitHub refused did not land. Its undo commits back the text the commit re
 a landed commit refuses Abort."""
 
 import pytest
+from answers import garbled
 from fake_github import CONTENTS_TOKEN, FakeGitHub
 from fixtures import compliant_store
 from plans import LEAF, Journal, RandomLike, Recorder, Tool, client, fake, lock, run_state
@@ -214,6 +215,17 @@ class TestACommit:
         assert world.executor.abort() is Outcome.ROLLED_BACK
         assert world.details(Action.UNDO)[STEP] == f"{PATH} on main holds the text it held before"
         assert world.commits() == [] and world.text() == OLD
+
+    def test_a_commit_answered_with_no_json_is_committed_back(self):
+        world = World()
+        (step,) = [s for s in world.plan.steps if s.id == STEP]
+        step.github.open = garbled(world.github, "PUT", CONTENTS)
+        assert world.executor.run() is Outcome.FAILED
+        assert world.failure().error == f"PUT {CONTENTS}: HTTP 200, not a JSON answer"
+        assert world.text() == world.staged() != OLD
+        step.github.open = world.github
+        assert world.executor.abort() is Outcome.ROLLED_BACK
+        assert world.text() == OLD
 
     def test_without_its_token_nothing_is_committed(self):
         world = World()
