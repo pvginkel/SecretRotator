@@ -48,7 +48,8 @@ REGISTRATIONS = "eso/prd/notifications/prd/registrations"
 # rotator/terraform/<app>/<keeper>: its data key, its deploy repo and the app's directory in it
 # ("" for its root), the Secret Terraform writes in the Application's namespace, and the
 # Deployments that read it on prd. A Secret only CronJobs read has none, nor has a database's
-# read-only role's, whose password people's tools take from its copy in the KubeCoder prd catalog.
+# read-only role's, whose password people's tools take from its copy in the KubeCoder prd catalog,
+# nor one that no promotion has brought to production yet.
 TERRAFORM = {
     "3dhouse-prd/db": ("password", "3DHouseDeploy", "", "3dhouse-db", ("3dhouse",)),
     "3dhouse-prd/keycloak_client": (
@@ -135,6 +136,7 @@ TERRAFORM = {
     "iot-prd/s3": ("access_key", "IotDeploy", "", "s3-credentials", ("iotsupport",)),
     "keycloak-dev/db": ("password", "HomelabAppsDeploy", "keycloak", "keycloak-db", ("keycloak",)),
     "keycloak-prd/db": ("password", "HomelabAppsDeploy", "keycloak", "keycloak-db", ("keycloak",)),
+    "kubecoder-prd/claude_home": ("token", "KubeCoderDeploy", "", "claude-home-backup-upload", ()),
     "pgadmin-prd/keycloak_client": (
         "client_secret",
         "HomelabAppsDeploy",
@@ -142,6 +144,8 @@ TERRAFORM = {
         "keycloak-client",
         ("pgadmin",),
     ),
+    "pilot-dev/core_db": ("password", "PilotDeploy", "", "pilot-core-db", ("pilot-core",)),
+    "pilot-dev/db": ("password", "PilotDeploy", "", "pilot-db", ("pilot",)),
     "pilot-dev/keycloak_client": (
         "client_secret",
         "PilotDeploy",
@@ -161,8 +165,39 @@ TERRAFORM = {
         "PilotDeploy",
         "",
         "keycloak-client-service",
+        ("pilot", "pilot-tools"),
+    ),
+    "pilot-prd/core_db": ("password", "PilotDeploy", "", "pilot-core-db", ()),
+    "pilot-prd/db": ("password", "PilotDeploy", "", "pilot-db", ("pilot",)),
+    "pilot-prd/keycloak_client": (
+        "client_secret",
+        "PilotDeploy",
+        "",
+        "keycloak-client",
         ("pilot",),
     ),
+    "pilot-prd/keycloak_client_projects": (
+        "client_secret",
+        "PilotDeploy",
+        "",
+        "keycloak-client-projects",
+        (),
+    ),
+    "pilot-prd/keycloak_client_service": (
+        "client_secret",
+        "PilotDeploy",
+        "",
+        "keycloak-client-service",
+        ("pilot",),
+    ),
+    "pilot-prd/keycloak_client_status_matrix": (
+        "client_secret",
+        "PilotDeploy",
+        "",
+        "keycloak-client-status-matrix",
+        ("pilot-status-matrix",),
+    ),
+    "pilot-prd/readonly": ("password", "PilotDeploy", "", "pilot-db-readonly", ()),
     "postgres-pas-prd/backups": (
         "token",
         "HomelabAppsDeploy",
@@ -210,24 +245,45 @@ ON_HOLD = {
     ("eso/prd/pilot/dev/kubecoder", "token", "external"),
     ("eso/prd/pilot/dev/sync", "token", "random"),
 }
-# The markers at never, each with a phrase of its note: a read-only role's, whose copy in the
-# catalog the kind doesn't write, and pilot-dev's, which is in use day and night.
+# What a note says of until when its marker waits: for production's Pilot, for a time at which
+# pilot-dev is quiet, and for the kind to write a read-only role's copy in the catalog too.
+PRODUCTION_HELD = (
+    "until PilotDeploy's main has no heldDown: true in config/prd/values.yaml any more"
+)
+DEV_IN_USE = "Until a time is set at which pilot-dev is quiet"
+COPY_UNWRITTEN = "until the kind also writes the copy"
+# The markers at never, each with what its note says.
 HELD = {
-    "3dhouse-prd/readonly": "until the kind also writes the copy",
-    "iot-prd/readonly": "until the kind also writes the copy",
-    "pilot-dev/keycloak_client": "Until a time is set at which pilot-dev is quiet",
-    "pilot-dev/keycloak_client_projects": "Until a time is set at which pilot-dev is quiet",
-    "pilot-dev/keycloak_client_service": "Until a time is set at which pilot-dev is quiet",
+    "3dhouse-prd/readonly": (COPY_UNWRITTEN,),
+    "iot-prd/readonly": (COPY_UNWRITTEN,),
+    "pilot-dev/core_db": (DEV_IN_USE,),
+    "pilot-dev/db": (DEV_IN_USE,),
+    "pilot-dev/keycloak_client": (DEV_IN_USE,),
+    "pilot-dev/keycloak_client_projects": (DEV_IN_USE,),
+    "pilot-dev/keycloak_client_service": (DEV_IN_USE,),
+    "pilot-prd/core_db": (PRODUCTION_HELD, "The promotion that ends the hold brings both"),
+    "pilot-prd/db": (PRODUCTION_HELD,),
+    "pilot-prd/keycloak_client": (PRODUCTION_HELD,),
+    "pilot-prd/keycloak_client_projects": (
+        PRODUCTION_HELD,
+        "The promotion that ends the hold brings both",
+    ),
+    "pilot-prd/keycloak_client_service": (PRODUCTION_HELD,),
+    "pilot-prd/keycloak_client_status_matrix": (PRODUCTION_HELD,),
+    "pilot-prd/readonly": (PRODUCTION_HELD, COPY_UNWRITTEN),
 }
+# The markers' Applications that follow prd, the branch a promotion moves; the others follow main.
+PROMOTED = {"kubecoder-prd", "pilot-prd"}
 # The markers' Applications the releases chart renders multi-source: upstream apps (ArgoCDDeploy
 # releases/values.yaml, an entry with `upstream:`).
 UPSTREAM = {"grafana-prd"}
 # The Deployments of the markers' namespaces as a snapshot of prd held them on 2026-10-10,
 # pgadmin-prd's, dnsmasq-prd's, electronics-inventory-prd's, fieldnotes-prd's, zigbee2mqtt-prd's
 # and iot-prd's on 2026-11-21, grafana-prd's on 2026-11-23, filexfer-prd's on 2026-12-21,
-# pilot-dev's on 2026-12-30 and 3dhouse-prd's and recipe-import-prd's on 2026-12-31, with the
-# Secrets each reads; the CronJobs s3-mirror, youtrack-backup and postgres-backup read three other
-# markers' Secrets, and nothing on prd reads the two read-only roles'.
+# 3dhouse-prd's and recipe-import-prd's on 2026-12-31 and kubecoder-prd's, pilot-dev's and
+# pilot-prd's on 2027-01-01, with the Secrets each reads; the CronJobs s3-mirror, youtrack-backup,
+# postgres-backup and claude-home-backup read four other markers' Secrets, and nothing on prd reads
+# the three read-only roles'.
 PRD = {
     ("3dhouse-prd", "3dhouse"): (
         "3dhouse-db",
@@ -277,6 +333,14 @@ PRD = {
     ),
     ("keycloak-dev", "keycloak"): ("keycloak-db",),
     ("keycloak-prd", "keycloak"): ("keycloak-db",),
+    ("kubecoder-prd", "kubecoder-bot"): ("kubecoder-bot-token", "kubecoder-client-token-bot"),
+    ("kubecoder-prd", "kubecoder-controller"): (
+        "kubecoder-client-token-bot",
+        "kubecoder-client-token-mcp",
+        "kubecoder-github-token",
+        "kubecoder-step-ca-provisioner-password",
+    ),
+    ("kubecoder-prd", "kubecoder-mcp"): ("kubecoder-client-token-mcp", "kubecoder-mcp-auth-token"),
     ("pgadmin-prd", "pgadmin"): ("keycloak-client", "postgres-pgadmin-admin"),
     ("pilot-dev", "pilot"): (
         "keycloak-client",
@@ -299,6 +363,26 @@ PRD = {
         "pilot-core-db",
         "pilot-core-drain-auth",
         "pilot-core-secret-key",
+    ),
+    ("pilot-dev", "pilot-tools"): ("keycloak-client-service", "pilot-projects-token"),
+    ("pilot-prd", "pilot"): (
+        "keycloak-client",
+        "keycloak-client-service",
+        "pilot-collector-token",
+        "pilot-db",
+        "pilot-drain-auth",
+        "pilot-extensions-key",
+        "pilot-kubecoder",
+        "pilot-projects-token",
+        "pilot-secret-key",
+        "pilot-sync",
+        "pilot-vapid",
+        "pilot-youtrack-webhook-token",
+    ),
+    ("pilot-prd", "pilot-collector"): ("pilot-collector-token",),
+    ("pilot-prd", "pilot-status-matrix"): (
+        "keycloak-client-status-matrix",
+        "pilot-status-matrix-mqtt",
     ),
     ("postgres-pas-prd", "postgres-pooler-rw"): (),
     ("recipe-import-prd", "recipe-import"): (
@@ -629,8 +713,8 @@ def test_the_keys_rotated_outside_the_tool_are_external_at_365_days(entries):
 
 
 def test_the_never_keys_that_stay_until_their_cards_land(entries):
-    # design R84; and, since 2026-12-31, what restarts Pilot (test_what_restarts_pilot_is_on_hold)
-    # and the read-only roles' markers.
+    # design R84; and what restarts Pilot (test_what_restarts_pilot_is_on_hold), and the markers
+    # that are on hold or whose copy the kind doesn't write.
     never = {
         (leaf, key, fields["kind"])
         for leaf, by_key in entries.items()
@@ -650,15 +734,14 @@ def test_the_never_keys_that_stay_until_their_cards_land(entries):
 
 
 def test_what_restarts_pilot_is_on_hold(entries):
-    """A rotation that restarts production's Pilot, or takes a promotion of PilotDeploy, waits until
-    PilotDeploy's main no longer holds it down; one that restarts pilot-dev, until pilot-dev has a
-    quiet time."""
-    production = "until PilotDeploy's main has no heldDown: true"
+    """A rotation that restarts production's Pilot, or renews its read-only role's password, waits
+    until PilotDeploy's main no longer holds it down; one that restarts pilot-dev, until pilot-dev
+    has a quiet time."""
     for leaf, key, kind in ON_HOLD:
         fields = entries[leaf][key]
         assert (fields["kind"], fields["interval"]) == (kind, "never"), (leaf, key)
         assert fields["notes"].startswith("On hold: "), (leaf, key)
-        assert (production in fields["notes"]) == ("/pilot/dev/" not in leaf), (leaf, key)
+        assert (PRODUCTION_HELD in fields["notes"]) == ("/pilot/dev/" not in leaf), (leaf, key)
 
 
 def test_the_leaves_once_manual_carry_the_kind_the_catalog_gives(entries):
@@ -1002,14 +1085,26 @@ def test_every_terraform_marker_names_its_repo_application_keeper_and_secret(ent
             "interval": "never" if at in HELD else "14d",
             "activate": "none",
         }, at
-        assert (HELD[at] in notes) if at in HELD else notes is None, at
+        if at not in HELD:
+            assert notes is None, at
+            continue
+        assert all(phrase in notes for phrase in HELD[at]), at
+        assert notes.startswith("On hold: ") == app.startswith("pilot-"), at
+
+
+def test_the_note_of_each_marker_of_pilot_dev_names_every_deployment_its_rotation_restarts(entries):
+    for at, (key, *_, readers) in TERRAFORM.items():
+        if at.startswith("pilot-dev/"):
+            notes = entries[f"rotator/terraform/{at}"][key]["notes"]
+            assert re.findall(r"deployment/([\w-]+)", notes) == list(readers), at
 
 
 @pytest.mark.parametrize("at", sorted(TERRAFORM))
 def test_a_terraform_marker_takes_the_keeper_file_its_application_s_hook_reads(entries, at):
     # The Application as the releases chart renders it, which prd's Applications held on
     # 2026-10-11: hook.path only for an app in a directory of its repo, and an upstream app's
-    # multi-source, its hook's parameters on its third source, as grafana-prd's on 2026-11-21.
+    # multi-source, its hook's parameters on its third source, as grafana-prd's on 2026-11-21. Two
+    # follow prd, as kubecoder-prd's and pilot-prd's on 2027-01-01.
     key, repo, path, _, _ = TERRAFORM[at]
     app = at.split("/")[0]
     stage = app.rsplit("-", 1)[1]
@@ -1017,11 +1112,12 @@ def test_a_terraform_marker_takes_the_keeper_file_its_application_s_hook_reads(e
     if path:
         hook["path"] = path
     upstream = app in UPSTREAM
-    application = argo_application(app, hook=hook, upstream=upstream)
+    follows = "prd" if app in PROMOTED else "main"
+    application = argo_application(app, hook=hook, upstream=upstream, follows=follows)
     assert ("sources" in application["spec"]) == upstream
     keeper = Keeper.of(entries[f"rotator/terraform/{at}"][key]["args"])
     where = f"{path}/" if path else ""
-    assert keeper_file(application, keeper) == (f"{where}config/{stage}/rotation.tfvars", "main")
+    assert keeper_file(application, keeper) == (f"{where}config/{stage}/rotation.tfvars", follows)
 
 
 @pytest.mark.parametrize("at", sorted(TERRAFORM))

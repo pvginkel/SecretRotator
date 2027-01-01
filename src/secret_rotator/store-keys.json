@@ -573,8 +573,17 @@
   "rotator/terraform/keycloak-prd/db": [
     "password"
   ],
+  "rotator/terraform/kubecoder-prd/claude_home": [
+    "token"
+  ],
   "rotator/terraform/pgadmin-prd/keycloak_client": [
     "client_secret"
+  ],
+  "rotator/terraform/pilot-dev/core_db": [
+    "password"
+  ],
+  "rotator/terraform/pilot-dev/db": [
+    "password"
   ],
   "rotator/terraform/pilot-dev/keycloak_client": [
     "client_secret"
@@ -584,6 +593,27 @@
   ],
   "rotator/terraform/pilot-dev/keycloak_client_service": [
     "client_secret"
+  ],
+  "rotator/terraform/pilot-prd/core_db": [
+    "password"
+  ],
+  "rotator/terraform/pilot-prd/db": [
+    "password"
+  ],
+  "rotator/terraform/pilot-prd/keycloak_client": [
+    "client_secret"
+  ],
+  "rotator/terraform/pilot-prd/keycloak_client_projects": [
+    "client_secret"
+  ],
+  "rotator/terraform/pilot-prd/keycloak_client_service": [
+    "client_secret"
+  ],
+  "rotator/terraform/pilot-prd/keycloak_client_status_matrix": [
+    "client_secret"
+  ],
+  "rotator/terraform/pilot-prd/readonly": [
+    "password"
   ],
   "rotator/terraform/postgres-pas-prd/backups": [
     "token"

@@ -470,10 +470,10 @@ eso/prd/kubecoder/prd/catalog:
       interval: never
       activate: none
       notes: "On hold: the password of production Pilot's read-only database role, for the PilotApp
-        environments. A new one needs PilotDeploy's keeper readonly and a promotion, which takes
-        production's Pilot down until PilotDeploy's main has no heldDown: true in
-        config/prd/values.yaml any more. Then copy it here from Secret pilot-prd/pilot-db-readonly,
-        yearly."
+        environments, held until PilotDeploy's main has no heldDown: true in config/prd/values.yaml
+        any more. Then 365d. Renew: run the marker rotator/terraform/pilot-prd/readonly, copy the
+        password of Secret pilot-prd/pilot-db-readonly here, sync kubecoder-secret-catalog and
+        restart kubecoder-controller, both in kubecoder-prd."
     pilot-projects-token: {kind: "copy:eso/prd/pilot/projects-token#token"}
     pilot-sync-token: {kind: "copy:eso/prd/pilot/prd/sync#token"}
     plex-token: {kind: "copy:eso/prd/sonos-controller/prd/plex#token"}
@@ -1188,7 +1188,8 @@ rotator/terraform/credentials:
   activate: none
   notes: "The terraform kind's token: fine-grained, on pvginkel, repository access all repositories,
     permission Contents read and write and nothing more. It commits keepers to
-    [<app>/]config/<stage>/rotation.tfvars on the main of each deploy repository with a marker."
+    [<app>/]config/<stage>/rotation.tfvars in each deploy repository with a marker: on main, and for
+    a stage that follows prd on prd too. It moves prd for its own commits alone."
 
 # The ssh-key kind's GitHub token, minted by the operator.
 rotator/ssh-key/credentials:
@@ -1454,12 +1455,39 @@ rotator/terraform/keycloak-prd/db:
   interval: 14d
   activate: none
 
+rotator/terraform/kubecoder-prd/claude_home:
+  marker: token
+  kind: terraform
+  args: {"repo":"pvginkel/KubeCoderDeploy","path":"","app":"kubecoder-prd","keeper":"claude_home","secret":"kubecoder-prd/claude-home-backup-upload"}
+  interval: 14d
+  activate: none
+
 rotator/terraform/pgadmin-prd/keycloak_client:
   marker: client_secret
   kind: terraform
   args: {"repo":"pvginkel/HomelabAppsDeploy","path":"pgadmin","app":"pgadmin-prd","keeper":"keycloak_client","secret":"pgadmin-prd/keycloak-client"}
   interval: 14d
   activate: none
+
+rotator/terraform/pilot-dev/core_db:
+  marker: password
+  kind: terraform
+  args: {"repo":"pvginkel/PilotDeploy","path":"","app":"pilot-dev","keeper":"core_db","secret":"pilot-dev/pilot-core-db"}
+  interval: never
+  activate: none
+  notes: "On hold: a rotation commits to PilotDeploy's main by itself and restarts
+    deployment/pilot-core in pilot-dev, which is in use day and night. Until a time is set at which
+    pilot-dev is quiet, it is run by hand at such a moment. Then 14d."
+
+rotator/terraform/pilot-dev/db:
+  marker: password
+  kind: terraform
+  args: {"repo":"pvginkel/PilotDeploy","path":"","app":"pilot-dev","keeper":"db","secret":"pilot-dev/pilot-db"}
+  interval: never
+  activate: none
+  notes: "On hold: a rotation commits to PilotDeploy's main by itself and restarts deployment/pilot
+    in pilot-dev, which is in use day and night. Until a time is set at which pilot-dev is quiet, it
+    is run by hand at such a moment. Then 14d."
 
 rotator/terraform/pilot-dev/keycloak_client:
   marker: client_secret
@@ -1487,9 +1515,77 @@ rotator/terraform/pilot-dev/keycloak_client_service:
   args: {"repo":"pvginkel/PilotDeploy","path":"","app":"pilot-dev","keeper":"keycloak_client_service","secret":"pilot-dev/keycloak-client-service"}
   interval: never
   activate: none
-  notes: "On hold: a rotation commits to PilotDeploy's main by itself and restarts
-    deployment/pilot in pilot-dev, which is in use day and night. Until a time is
-    set at which pilot-dev is quiet, it is run by hand at such a moment. Then 14d again."
+  notes: "On hold: a rotation commits to PilotDeploy's main by itself and restarts deployment/pilot
+    and deployment/pilot-tools in pilot-dev, which is in use day and night. Until a time is set at
+    which pilot-dev is quiet, it is run by hand at such a moment. Then 14d again."
+
+rotator/terraform/pilot-prd/core_db:
+  marker: password
+  kind: terraform
+  args: {"repo":"pvginkel/PilotDeploy","path":"","app":"pilot-prd","keeper":"core_db","secret":"pilot-prd/pilot-core-db"}
+  interval: never
+  activate: none
+  notes: "On hold: production has neither this keeper nor its Secret yet. The promotion that ends
+    the hold brings both; it waits until PilotDeploy's main has no heldDown: true in
+    config/prd/values.yaml any more. After it 14d."
+
+rotator/terraform/pilot-prd/db:
+  marker: password
+  kind: terraform
+  args: {"repo":"pvginkel/PilotDeploy","path":"","app":"pilot-prd","keeper":"db","secret":"pilot-prd/pilot-db"}
+  interval: never
+  activate: none
+  notes: "On hold: a rotation restarts production's Pilot, which is held until PilotDeploy's main
+    has no heldDown: true in config/prd/values.yaml any more. Then 14d."
+
+rotator/terraform/pilot-prd/keycloak_client:
+  marker: client_secret
+  kind: terraform
+  args: {"repo":"pvginkel/PilotDeploy","path":"","app":"pilot-prd","keeper":"keycloak_client","secret":"pilot-prd/keycloak-client"}
+  interval: never
+  activate: none
+  notes: "On hold: a rotation restarts production's Pilot, which is held until PilotDeploy's main
+    has no heldDown: true in config/prd/values.yaml any more. Then 14d."
+
+rotator/terraform/pilot-prd/keycloak_client_projects:
+  marker: client_secret
+  kind: terraform
+  args: {"repo":"pvginkel/PilotDeploy","path":"","app":"pilot-prd","keeper":"keycloak_client_projects","secret":"pilot-prd/keycloak-client-projects"}
+  interval: never
+  activate: none
+  notes: "On hold: production has neither this keeper nor its Secret yet. The promotion that ends
+    the hold brings both; it waits until PilotDeploy's main has no heldDown: true in
+    config/prd/values.yaml any more. After it 14d."
+
+rotator/terraform/pilot-prd/keycloak_client_service:
+  marker: client_secret
+  kind: terraform
+  args: {"repo":"pvginkel/PilotDeploy","path":"","app":"pilot-prd","keeper":"keycloak_client_service","secret":"pilot-prd/keycloak-client-service"}
+  interval: never
+  activate: none
+  notes: "On hold: a rotation restarts production's Pilot, which is held until PilotDeploy's main
+    has no heldDown: true in config/prd/values.yaml any more. Then 14d."
+
+rotator/terraform/pilot-prd/keycloak_client_status_matrix:
+  marker: client_secret
+  kind: terraform
+  args: {"repo":"pvginkel/PilotDeploy","path":"","app":"pilot-prd","keeper":"keycloak_client_status_matrix","secret":"pilot-prd/keycloak-client-status-matrix"}
+  interval: never
+  activate: none
+  notes: "On hold: a rotation restarts deployment/pilot-status-matrix, part of production's Pilot,
+    which is held until PilotDeploy's main has no heldDown: true in config/prd/values.yaml any more.
+    Then 14d."
+
+rotator/terraform/pilot-prd/readonly:
+  marker: password
+  kind: terraform
+  args: {"repo":"pvginkel/PilotDeploy","path":"","app":"pilot-prd","keeper":"readonly","secret":"pilot-prd/pilot-db-readonly"}
+  interval: never
+  activate: none
+  notes: "On hold: until PilotDeploy's main has no heldDown: true in config/prd/values.yaml any
+    more, then until the kind also writes the copy, the KubeCoder prd catalog's
+    pilot-prd-db-readonly-password, which a rotation leaves stale. In between, run it by hand with
+    that key's own steps. Then 14d."
 
 rotator/terraform/postgres-pas-prd/backups:
   marker: token
