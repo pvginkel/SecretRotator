@@ -7,6 +7,14 @@ all:
         pve:
         pve1:
         pve2:
+    iac_agent:
+      hosts:
+        srviac:
+    openbao:
+      hosts:
+        srvvault1:
+        srvvault2:
+        srvvault3:
     ansible_key:
       children:
         ansible_key_always_up:

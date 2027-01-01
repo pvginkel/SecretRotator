@@ -1,9 +1,10 @@
 """The standing card (design §3.3, R16): one open ANS card with the switches' tag carries what is
-open — findings, failed rotations and activations, plans stopped or skipped, VMs a rotation left up,
-manual rotations due.
-A run rewrites its description to the current list and comments with what changed; a run that
-changes nothing touches nothing; with nothing open and no card open, none is made. The operator
-closes the card once it is actioned, and the next finding opens a new one.
+open — findings, failed rotations and activations, plans stopped or skipped, a failed backup, VMs a
+rotation left up, manual rotations due.
+A run rewrites its description to the current list and comments with what changed (post); a run that
+changes nothing touches nothing; with nothing open and no card open, none is made. A run without the
+current list adds what it has to what the card holds (add). The operator closes the card once it is
+actioned, and the next finding opens a new one.
 
 The description's `- ` lines are the list a run compares its own with: an item is one line."""
 
@@ -15,6 +16,8 @@ from secret_rotator.youtrack import Card, YouTrack
 SUMMARY = "Secret rotation: findings and failed rotations"
 DRY_RUN = " (dry run)"
 ITEM = "- "
+HEADING = "### "
+NOTHING = "Nothing is open."
 EXPLAIN = (
     "Every nightly run of the secret rotator rewrites this list and comments with what changed. "
     "Close the card once it is actioned; the next finding opens a new one."
@@ -35,10 +38,25 @@ def render(sections: list[Section], today: datetime.date, dry_run: bool) -> str:
     lines = [f"Open as of {today}{DRY_RUN if dry_run else ''}.", "", EXPLAIN]
     for section in sections:
         if section.items:
-            lines += ["", f"### {section.title}", *(ITEM + item for item in section.items)]
+            lines += ["", HEADING + section.title, *(ITEM + item for item in section.items)]
     if not any(section.items for section in sections):
-        lines += ["", "Nothing is open."]
+        lines += ["", NOTHING]
     return "\n".join(lines)
+
+
+def with_section(description: str, section: Section) -> str:
+    """The description with the section's items too, under its heading, every other line of it as it
+    was."""
+    lines = [line for line in description.splitlines() if line != NOTHING]
+    items = [ITEM + item for item in section.items]
+    if (heading := HEADING + section.title) in lines:
+        at = lines.index(heading) + 1
+        while at < len(lines) and lines[at].startswith(ITEM):
+            at += 1
+        return "\n".join([*lines[:at], *items, *lines[at:]])
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join([*lines, "", heading, *items])
 
 
 def items_of(description: str) -> list[str]:
@@ -85,3 +103,27 @@ def post(
     youtrack.describe(card, description)
     youtrack.comment(card, comment(new, gone, today, dry_run))
     return card, f"{card.readable}: {len(new)} new, {len(gone)} resolved"
+
+
+def add(
+    youtrack: YouTrack,
+    tag: str,
+    card: Card | None,
+    section: Section,
+    *,
+    today: datetime.date,
+    dry_run: bool,
+) -> tuple[Card, str]:
+    """Adds the section's items to the open card, whose every line stays, or makes a card of them;
+    the card, and what was done, for the log. For a run that has no current list: nothing counts as
+    resolved."""
+    if card is None:
+        return post(youtrack, tag, card, [section], today=today, dry_run=dry_run)
+    held = items_of(card.description)
+    new = [item for item in dict.fromkeys(map(one_line, section.items)) if item not in held]
+    if not new:
+        return card, f"{card.readable}: nothing changed"
+    description = with_section(card.description, Section(section.title, tuple(new)))
+    youtrack.describe(card, description)
+    youtrack.comment(card, comment(new, [], today, dry_run))
+    return card, f"{card.readable}: {len(new)} new, {len(held)} left as they were"

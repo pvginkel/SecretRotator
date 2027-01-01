@@ -71,6 +71,7 @@ TONES = tuple(dict.fromkeys(TONE.values()))
 TONE_COLOUR = {"due": DUE, "accent": ACCENT, "primary": RUN, "error": ERR, "success": OK}
 TONE_TEXT = {"due": "#E0E0E0", "accent": HEAD, "primary": RUN, "error": ERR, "success": OK}
 MAX_LINES = 8  # a step log's lines at most; a failed line's error row comes on top
+BACKING_UP = "the backup runs"
 
 
 # --- formatting ---------------------------------------------------------------
@@ -140,14 +141,23 @@ def title_markup(item: Item, selected: bool) -> str:
 
 
 def info_text(item: Item, today: datetime.date, now: datetime.datetime) -> Text:
-    """The information line (§7.2, §7.3): while the wizard runs, the plan's estimate is kept."""
+    """The information line (§7.2, §7.3): where its plan stands, and that the backup after it still
+    runs."""
+    stands = stand_text(item, today, now)
+    return stands.append(f" · {BACKING_UP}", style=RUN) if item.backing_up else stands
+
+
+def stand_text(item: Item, today: datetime.date, now: datetime.datetime) -> Text:
+    """While the wizard runs, the plan's estimate is kept."""
     r = item.rotation
     if item.phase is Phase.DONE:
         return Text("done", style=f"bold {OK}")
     if item.phase is Phase.ROLLED_BACK:
         return Text("rolled back", style="bold")
     if item.phase is Phase.IN_FLIGHT:
-        return Text(f"{since_text(r.flight.since, now)} · {r.plan.ask} · {minutes(item.estimate)}")
+        # One left in flight by quitting has no flight: it was not in flight when listed.
+        since = "in flight" if r.flight is None else since_text(r.flight.since, now)
+        return Text(f"{since} · {r.plan.ask} · {minutes(item.estimate)}")
     due = due_part(r.due_at, today)
     if item.phase is Phase.FAILED:
         where = f"step {item.screen.index + 1} of {len(item.screens)} · {item.stopped_at()}"
@@ -319,7 +329,7 @@ class Instruction(Static):
 
 
 class Notice(Static):
-    """What the session said of the box's last run: a lock held, an error."""
+    """What the session said of the box's last run: a lock held, an error, the backup after it."""
 
     DEFAULT_CSS = "Notice { height: auto; margin-top: 1; color: $text-muted; }"
 
@@ -713,8 +723,8 @@ class ConfirmModal(ModalScreen[bool]):
 
 
 class DetailsModal(ModalScreen[None]):
-    """A failure's technical detail (§4.5): the stack trace, the API response, the kubectl output.
-    Close at the right edge; Esc, q and ⏎ close it too."""
+    """A failure's technical detail (§4.5): the stack trace, the API response, the kubectl output;
+    or what failed of a backup. Close at the right edge; Esc, q and ⏎ close it too."""
 
     AUTO_FOCUS = "#close"
     BINDINGS = [Binding("escape,q,enter", "close", "Close")]

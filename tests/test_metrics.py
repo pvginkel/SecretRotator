@@ -7,6 +7,7 @@ import datetime
 import io
 
 import pytest
+from fake_backup import backed_up
 from fake_cluster import TOKEN, FakeCluster
 from fake_openbao import ROLE_ID, SECRET_ID
 from fake_pushgateway import GROUPS, SERVICE, parse
@@ -296,7 +297,9 @@ class TestAnOperatorsProcess:
         monkeypatch.setenv("COLORTERM", "truecolor")
         bao = fake_of(store_of(**ACTIVATE_NONE))
         cluster = FakeCluster()
-        code = cli.main(["ui"], opener=bao, out=pytest.fail, environ=ENV, kube=cluster.kube)
+        code = cli.main(
+            ["ui"], opener=bao, out=pytest.fail, environ=ENV, kube=cluster.kube, backup=backed_up
+        )
         assert code == 0
         assert cluster.pushes() == ["state"]
         assert (LEAF, "token") in keys_in(cluster.pushgateway, "secret_rotation_key_info")
@@ -311,6 +314,7 @@ class TestAnOperatorsProcess:
             environ=ENV,
             console=lambda: Console(io.StringIO("y\nSECRET-psk\nc\n"), io.StringIO()),
             kube=cluster.kube,
+            backup=backed_up,
             source=lambda: "commit c0ffee",
         )
         assert code == 0
@@ -333,6 +337,7 @@ class TestAnOperatorsProcess:
             environ=ENV,
             console=lambda: Console(io.StringIO("y\nx\n"), io.StringIO()),
             kube=cluster.kube,
+            backup=backed_up,
             source=lambda: "commit c0ffee",
         )
         assert code == 1

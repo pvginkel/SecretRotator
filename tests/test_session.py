@@ -1,10 +1,12 @@
 """One way to run a plan for every front end (design §4.5, §7.4): what is offered where the plan
-stands, Abort's guard and its refusal reason, Details, the break of a dead holder's lock, and the
-Telegram message for every failure — also with the executor on a thread of its own, its operator
-steps answered from the front end's thread and a running tool step stopped from there."""
+stands, Abort's guard and its refusal reason, Details, the break of a dead holder's lock, the
+Telegram message for every failure, and the backup that follows a plan — also with the executor on a
+thread of its own, its operator steps answered from the front end's thread and a running tool step
+stopped from there."""
 
 import queue
 
+from fake_backup import BOTH, REFUSED, FakeBackup
 from plans import (
     LEAF,
     Confirm,
@@ -48,12 +50,13 @@ class Front:
         answer = self.answers.pop(0)
         return answer() if callable(answer) else answer
 
-    def session(self, e, *, notify=True):
+    def session(self, e, *, notify=True, backup=None):
         return Session(
             e,
             say=self.said.append,
             confirm=self.confirm,
             notify=self.told.append if notify else None,
+            backup=backup or FakeBackup(),
             command=UI,
         )
 
@@ -149,7 +152,8 @@ class TestAttempt:
         def down(text):
             raise TelegramError("sendMessage: HTTP 502")
 
-        session = Session(e, say=front.said.append, confirm=front.confirm, notify=down, command=UI)
+        session = front.session(e)
+        session.notify = down
         assert session.attempt(e.run) is Outcome.FAILED
         assert front.said == ["The Telegram message about it is not sent: sendMessage: HTTP 502"]
 
@@ -259,3 +263,35 @@ class TestOffItsOwnThread:
         assert Choice.RESUME in session.offer(e.load()).choices
         assert session.attempt(e.run) is Outcome.DONE
         assert j == [("run", "rollout"), ("run", "rollout")]
+
+
+class TestTheBackup:
+    def test_each_part_is_said_and_a_success_is_told_nowhere_else(self):
+        front = Front()
+        assert front.session(executor(fake(), plan_of(), Recorder())).back_up() == []
+        assert front.said == BOTH and front.told == []
+
+    def test_what_failed_is_told_in_telegram_too(self):
+        front = Front()
+        e = executor(fake(), plan_of(), Recorder())
+        assert front.session(e, backup=FakeBackup(REFUSED)).back_up() == [REFUSED]
+        assert front.said == [f"backup: {REFUSED}"]
+        assert front.told == [
+            f"In `{UI}`: The backup failed, and the next run takes it again:\n• {REFUSED}"
+        ]
+
+    def test_without_a_chat_it_is_said_alone(self):
+        front = Front()
+        e = executor(fake(), plan_of(), Recorder())
+        front.session(e, notify=False, backup=FakeBackup(REFUSED)).back_up()
+        assert front.said == [f"backup: {REFUSED}"] and front.told == []
+
+    def test_a_plan_is_tried_once_it_ran_or_was_aborted_under_the_lock(self):
+        bao, e, _ = left(plan_of(Confirm("check")), Abandon.EXIT)
+        assert not e.tried  # only taken up
+        Lock(client(bao), "run x on gone, pid 1").take("a plan")
+        assert Front(False).session(e).attempt(e.run) is None and not e.tried
+        bao.leaves[LOCK_LEAF]["data"] = {}
+        assert Front().session(e).attempt(e.abort) is Outcome.ROLLED_BACK and e.tried
+        e = executor(fake(), plan_of(), Recorder())
+        assert Front().session(e).attempt(e.run) is Outcome.DONE and e.tried

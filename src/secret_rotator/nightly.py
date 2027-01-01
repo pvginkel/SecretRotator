@@ -5,9 +5,11 @@ each plan acts on answers, the health of its rollout targets and of the Argo App
 and the plans under the executor, a failed one rolled back by the run itself (ruling D2). A VM that
 may be off a plan needs is started for it and shut down after (vmsteps); one that does not answer
 then skips the plan for the night. After the plans, every VM a rotation left up is tried again, and
-one still up goes on the card. Last the standing card, the digest and the metrics (design §3.4):
-the run health every night, the lock held included, the state and the findings once it audited the
-store. One plan's failure never ends the run: it exits non-zero only when the run itself broke."""
+one still up goes on the card. Then the backup (backup), every night, a dry run's and one that found
+the lock held included: what failed of it is on the card and in Telegram. Last the standing card,
+the digest and the metrics (design §3.4): the run health every night, the lock held included, the
+state and the findings once it audited the store. A failed plan or backup never ends the run: it
+exits non-zero only when the run itself broke."""
 
 import datetime
 import time
@@ -20,6 +22,7 @@ from secret_rotator.ansiblekey import AnsibleKey
 from secret_rotator.ansiblesteps import Ansible
 from secret_rotator.argocdsteps import ArgocdSync
 from secret_rotator.audit import Audit, Leaf, audit, due_keys, live_store, report
+from secret_rotator.backup import Backup
 from secret_rotator.cluster import Cluster
 from secret_rotator.executor import Executor, Outcome
 from secret_rotator.github import GitHub
@@ -34,7 +37,7 @@ from secret_rotator.staging import flights
 from secret_rotator.state import LeafState, LeftUp, State
 from secret_rotator.switches import Switches
 from secret_rotator.telegram import TOKEN as BOT_TOKEN
-from secret_rotator.telegram import Telegram, TelegramError, failed
+from secret_rotator.telegram import Telegram, TelegramError, backup_failed, failed
 from secret_rotator.terminal import due_text, plan_lines, took
 from secret_rotator.vmsteps import Pve, shut_down
 from secret_rotator.youtrack import TOKEN as CARD_TOKEN
@@ -155,6 +158,7 @@ class Night:
         *,
         youtrack: YouTrack,
         telegram: Telegram | None,
+        backup: Backup,
         out: Callable[[str], None],
         holder: str,
         now: Callable[[], datetime.datetime] = utcnow,
@@ -177,6 +181,7 @@ class Night:
         self.dry_run = switches.dry_run
         self.youtrack = youtrack
         self.telegram = telegram
+        self.backup = backup
         self.out = out
         self.now = now
         self.today = now().date()
@@ -199,6 +204,7 @@ class Night:
         self.upcoming: dict[str, list[tuple[str, datetime.date]]] = {}  # warned, not due yet
         self.failed_tonight: set[str] = set()
         self.left_up: dict[str, LeftUp] = {}  # the records of the VMs a rotation left up
+        self.not_backed_up: list[str] = []  # what failed of the backup (Backup.take)
 
     def go(self) -> int:
         began = self.clock()
@@ -210,6 +216,8 @@ class Night:
         )
         if (holder := self.lock.holder()) is not None:
             self.locked_out(holder, "it ran nothing tonight")
+            self.back_up()
+            self.tell_backup_alone()
             self.push_metrics(began, audited=False)
             return 1 if self.broken else 0
         self.store.update(live_store(self.bao, runs=True))
@@ -229,6 +237,7 @@ class Night:
         if self.deferred:
             self.out(f"{self.deferred} plan(s) past the cap: the next nights take them")
         self.shut_down_left_up()
+        self.back_up()
         self.post_card()
         self.digest()
         self.push_metrics(began, audited=True)
@@ -497,6 +506,34 @@ class Night:
         except Exception as e:  # it stops neither the card, the digest nor the metrics
             self.out(f"    error: {problem(e)}")
 
+    def back_up(self) -> None:
+        """After everything the night writes to OpenBao but one mark, that a leaf waits for the card
+        it is named on (hold): a store restored without it tries that leaf a night early."""
+        self.not_backed_up = self.backup.take(self.out)
+
+    def tell_backup_alone(self) -> None:
+        """A failed backup of a night that has no list to write the card from: added to what the
+        card holds, and a message of its own."""
+        if not self.not_backed_up:
+            return
+        self.find_card()
+        self.carry(
+            lambda: cards.add(
+                self.youtrack,
+                self.switches.card_tag,
+                self.card,
+                self.backup_section(),
+                today=self.today,
+                dry_run=self.dry_run,
+            )
+        )
+        self.send(backup_failed(self.not_backed_up))
+
+    def backup_section(self) -> cards.Section:
+        return cards.Section(
+            "Backup", tuple(f"{part}; the next run tries again" for part in self.not_backed_up)
+        )
+
     def follow(self) -> None:
         """The rotator's Ansible key file holds the key its leaf holds."""
         if self.ansible_key is not None:
@@ -567,6 +604,7 @@ class Night:
                 "Findings", tuple(f"`{f.leaf}`: {f.key}: {f.message}" for f in self.result.findings)
             ),
             cards.Section("Rotations", (*self.state_items(), *self.problems, *self.skipped)),
+            self.backup_section(),
             cards.Section(
                 "VMs left up",
                 tuple(
@@ -580,11 +618,8 @@ class Night:
                 tuple(manual_line(leaf, k, self.today) for leaf, k in sorted(self.manual.items())),
             ),
         ]
-        if not self.card_known:
-            self.out("card: not posted, since the open card could not be looked up")
-            return
-        try:
-            posted, what = cards.post(
+        posted = self.carry(
+            lambda: cards.post(
                 self.youtrack,
                 self.switches.card_tag,
                 self.card,
@@ -592,13 +627,23 @@ class Night:
                 today=self.today,
                 dry_run=self.dry_run,
             )
+        )
+        if posted is not None and not self.dry_run:
+            self.hold(posted)
+
+    def carry(self, post: Callable[[], tuple[Card | None, str]]) -> Card | None:
+        """The card that carries what post puts on it; None when none does."""
+        if not self.card_known:
+            self.out("card: not posted, since the open card could not be looked up")
+            return None
+        try:
+            posted, what = post()
         except YouTrackError as e:
             self.out(f"error: the standing card is not posted: {e}")
             self.broken = True
-            return
+            return None
         self.out(f"card: {what}")
-        if posted is not None and not self.dry_run:
-            self.hold(posted)
+        return posted
 
     def hold(self, card: Card) -> None:
         """Every leaf failed HOLD_AFTER nights in a row now waits for this card to close."""
@@ -623,6 +668,8 @@ class Night:
             lines += [f"{done} {len(self.rotated)}:", *(f"• {r}" for r in self.rotated)]
         if self.failures:
             lines += [f"Failed {len(self.failures)}:", *(f"• {f}" for f in self.failures)]
+        if self.not_backed_up:
+            lines.append(backup_failed(self.not_backed_up))
         if self.deferred:
             cap = self.switches.max_rotations_per_run
             lines.append(
@@ -656,6 +703,7 @@ def run(
     *,
     youtrack: Callable[[Callable[[], str]], YouTrack] = YouTrack,
     telegram: Callable[[str, int], Telegram] = Telegram,
+    backup: Backup,
     out: Callable[[str], None],
     holder: str,
     now: Callable[[], datetime.datetime] = utcnow,
@@ -681,6 +729,7 @@ def run(
         switches,
         youtrack=youtrack(lambda: bao.value(*CARD_TOKEN)),
         telegram=bot,
+        backup=backup,
         out=out,
         holder=holder,
         now=now,

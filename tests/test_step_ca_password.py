@@ -15,6 +15,7 @@ import urllib.error
 from pathlib import Path
 
 import pytest
+from fake_backup import FakeBackup
 from fake_cluster import FakeCluster, externalsecret, pod_spec, workload
 from fake_step import REFUSED
 from fake_step_ca import FakeStepCa
@@ -498,6 +499,7 @@ class TestTheFrontEnds:
             holder="run test",
             today=datetime.date(2026, 10, 9),
             cluster=Cluster(world.cluster.kube()),
+            backup=FakeBackup(),
         )
         out = con.stdout.getvalue()
         assert code == 0

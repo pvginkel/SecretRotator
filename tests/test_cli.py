@@ -1,5 +1,5 @@
-"""The command line: its usage errors, the stamp command, and the offline audit over a key
-file."""
+"""The command line: its usage errors, the stamp command, the render command, and the offline audit
+over a key file."""
 
 import datetime
 import io
@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from fake_backup import BOTH, backed_up
 from fake_cluster import TOKEN, FakeCluster, compliant_objects, snapshot
 from fake_openbao import ROLE_ID, SECRET_ID, FakeOpenBao, approle
 from fake_openbao import TOKEN as BAO_TOKEN
@@ -22,12 +23,16 @@ from fake_telegram import TOKEN as BOT
 from fake_youtrack import TAG, FakeYouTrack
 from fixtures import COMPLIANT, edit, fields_of
 from plans import COPY, LEAF, client, fake_of, left_up_of, put_left_up, put_state, state_of
+from test_backup import World as BackupWorld
 from test_kinds import ACTIVATE_NONE, WIFI, store_of
 from test_nightly import TRELLO, WEBHOOK
 from test_nightly import world as nightly_world
+from test_secretsfile import env_of
 
-from secret_rotator import ansiblekey, cli
+from secret_rotator import ansiblekey, cli, secretsfile
+from secret_rotator.ansiblesteps import Ran
 from secret_rotator.audit import audit, due_keys, live_store
+from secret_rotator.backup import Backup
 from secret_rotator.console import Console
 from secret_rotator.contract import LOCK_LEAF, STATE_LEAF
 from secret_rotator.executor import Executor
@@ -77,6 +82,7 @@ def test_the_live_audit_takes_no_seed():
         ["run", "x/y"],
         ["run"],
         ["ui"],
+        ["render"],
     ],
 )
 def test_a_live_command_without_the_rotators_approle_is_a_usage_error(argv):
@@ -131,6 +137,7 @@ def test_run_takes_a_leaf_and_runs_its_plan_in_the_terminal():
         environ=env,
         console=lambda: con,
         kube=FakeCluster().kube,
+        backup=backed_up,
         source=lambda: SOURCE,
     )
     assert code == 0
@@ -158,6 +165,7 @@ def test_ui_lists_every_rotation_with_an_operator_step_in_full_colour(monkeypatc
         out=pytest.fail,
         environ=env,
         kube=FakeCluster().kube,
+        backup=backed_up,
         switches=switches(),
     )
     assert code == 0
@@ -198,6 +206,7 @@ class TestTheNightlyRun:
             environ=ENV,
             kube=cluster.kube,
             switches=switches(paused=True),
+            backup=lambda bao, key: pytest.fail("a backup"),
             source=lambda: SOURCE,
         )
         assert code == 0
@@ -220,6 +229,7 @@ class TestTheNightlyRun:
             out=lines.append,
             environ=ENV,
             kube=FakeCluster().kube,
+            backup=backed_up,
             switches=switches(),
             youtrack=lambda token: YouTrack(token, opener=youtrack),
             telegram=lambda token, chat: Telegram(token, chat, opener=telegram),
@@ -233,6 +243,63 @@ class TestTheNightlyRun:
         ]
         assert taken[0][3]["data"]["holder"].startswith("run on ")
         assert "Rotated 1:" in telegram.messages[-1]
+        assert [line for line in lines if line.startswith("backup: ")] == BOTH
+
+
+class TestRender:
+    """`render`: the rendered secrets.yaml on the container's tmpfs, with any AppRole's login, and
+    nothing uploaded."""
+
+    ENV = {cli.ROLE_ID_ENV: "role-id-of-iac-agent", cli.SECRET_ID_ENV: "SECRET-of-iac-agent"}
+
+    @pytest.fixture
+    def left(self, tmp_path, monkeypatch):
+        """Where it leaves the file."""
+        path = tmp_path / "shm" / "secrets.yaml"
+        path.parent.mkdir()
+        monkeypatch.setattr(secretsfile, "RENDERED", path)
+        return path
+
+    def run(self, world):
+        lines = []
+        secret_id = {self.ENV[cli.SECRET_ID_ENV]: "a1"}
+        world.bao.approles["iac-agent"] = approle(self.ENV[cli.ROLE_ID_ENV], **secret_id)
+        world.bao.tokens = {"token-of-iac-agent"}
+        code = cli.main(
+            ["render"],
+            opener=world.bao,
+            out=lines.append,
+            environ=self.ENV,
+            kube=lambda token: pytest.fail("render built a cluster client"),
+            backup=lambda bao, key: Backup(bao, world.key, ssh=world, opener=world.server),
+        )
+        return code, lines
+
+    def test_it_leaves_the_file_for_its_owner_alone_and_prints_nothing(self, left, tmp_path, capfd):
+        world = BackupWorld(tmp_path)
+        assert self.run(world) == (0, [])
+        assert capfd.readouterr() == ("", "")
+        assert env_of(left.read_text())["SECRET_ROTATOR_SECRET_ID"] == "0e1234"
+        assert left.stat().st_mode & 0o777 == 0o600 and list(left.parent.iterdir()) == [left]
+        assert world.server.requests == []
+
+    def test_what_keeps_it_from_it_is_one_line_and_leaves_no_file(self, left, tmp_path):
+        world = BackupWorld(tmp_path)
+        world.file = "env: []\n"
+        code, (line,) = self.run(world)
+        assert code == 1
+        assert line.startswith("error: /etc/iac/secrets.yaml has no !bao reference")
+        world.nodes, world.read_ends = {}, Ran(255, "ssh: no route to host\n")
+        code, (line,) = self.run(world)
+        assert (code, line) == (
+            1,
+            "error: /etc/iac/secrets.yaml cannot be read on srviac: exited 255: ssh: no route to "
+            "host",
+        )
+        assert list(left.parent.iterdir()) == []
+
+    def test_it_is_left_on_a_tmpfs(self):
+        assert str(secretsfile.RENDERED.parent) == "/dev/shm"
 
 
 class TestStamp:
@@ -716,6 +783,7 @@ class TestTheRotatorsAnsibleKey:
             out=lambda line: None,
             environ=ENV,
             kube=FakeCluster().kube,
+            backup=backed_up,
             switches=switches(),
             youtrack=lambda token: YouTrack(token, opener=FakeYouTrack()),
             telegram=lambda token, chat: Telegram(token, chat, opener=FakeTelegram()),
@@ -732,6 +800,7 @@ class TestTheRotatorsAnsibleKey:
             environ=ENV,
             console=lambda: con,
             kube=FakeCluster().kube,
+            backup=backed_up,
             source=lambda: SOURCE,
         )
         assert code == 0 and self.real(handed)
@@ -745,6 +814,7 @@ class TestTheRotatorsAnsibleKey:
             out=pytest.fail,
             environ=ENV,
             kube=FakeCluster().kube,
+            backup=backed_up,
             switches=switches(),
         )
         assert code == 0

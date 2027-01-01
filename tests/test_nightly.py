@@ -2,7 +2,8 @@
 the cluster, YouTrack and Telegram: the lock, the dry run, the due set oldest first under the cap
 and kinds_enabled, admission and the manual warnings, the health gate, a failed plan rolled back by
 the run and the backoff after three nights, two plans of one night on a VM that is off, a VM a
-rotation left up tried again after the plans, and the standing card."""
+rotation left up tried again after the plans, the backup every night ends with, and the standing
+card."""
 
 import datetime
 import functools
@@ -10,6 +11,7 @@ import itertools
 import json
 
 import pytest
+from fake_backup import BOTH, REFUSED, FakeBackup
 from fake_cluster import ROTATOR, FakeCluster, token_in, token_secret
 from fake_hub import HUB, FakeHub
 from fake_openbao import ROLE_ID, SECRET_ID, TOKEN
@@ -97,6 +99,7 @@ class Night:
         self.kinds = kinds
         self.opener = opener or self.bao
         self.pve = self.ansible_key = None
+        self.backup = FakeBackup()
         self.lines = []
         # A step that runs again writes another mark on its target only with another time.
         self.ticks = itertools.count()
@@ -118,6 +121,7 @@ class Night:
             Switches(**settings),
             youtrack=self.card_client,
             telegram=self.bot,
+            backup=self.backup,
             out=self.lines.append,
             holder="run on srviac, pid 7",
             now=lambda: now + datetime.timedelta(microseconds=next(self.ticks)),
@@ -925,3 +929,127 @@ def test_the_log_carries_no_secret_value():
     night = Night()
     night()
     assert "SECRET" not in night.log()
+
+
+def locked(bao):
+    """The world with its lock held by an operator's run."""
+    bao.leaves[LOCK_LEAF] = {
+        "data": {"holder": "run x/y on c1", "since": "now", "plan": "random plan of x/y"},
+        "meta": {},
+    }
+    return bao
+
+
+class TestTheBackup:
+    """The night's last act but the card, the digest and the metrics."""
+
+    def test_it_follows_every_night_but_a_paused_one(self):
+        """A paused one never gets here (test_cli)."""
+        for night, switches in (
+            (Night(), {}),
+            (Night(world(due=())), {}),  # a night that rotates nothing
+            (Night(), {"dry_run": True}),
+            (Night(locked(world())), {}),
+            (Night(locked(world())), {"dry_run": True}),
+        ):
+            assert night(**switches) == 0
+            assert night.backup.taken == 1
+            assert [line for line in night.lines if line.startswith("backup: ")] == BOTH
+
+    def test_it_is_taken_after_the_last_write_and_before_the_card_and_the_digest(self):
+        vm = FakeVm(DEV_VM, 919, "pve", status="running")
+        bao = world()
+        bao.leaves[STRAY] = {"data": {"x": "SECRET-stray"}, "meta": dict(NOT_ANNOTATED)}
+        put_left_up(bao, DEV_VM)
+        night = Night(bao)
+        night.pve = Pve(FakePve([vm]))
+        seen = []
+
+        def taking():
+            stamps = [state_of(bao, leaf).stamps for leaf in (LEAF, TRELLO)]
+            seen.append((stamps, left_up_of(bao), vm.status, len(bao.writes())))
+            assert bao.data(LOCK_LEAF) == {}
+            assert night.youtrack.writes() == [] and night.telegram.messages == []
+            assert night.cluster.pushes() == []
+
+        night.backup.taking = taking
+        assert night() == 0
+        (((leaf, trello), left_up, status, writes),) = seen
+        assert leaf["token"] == trello["bearer-token"] == TODAY.isoformat()
+        assert left_up == {} and status == "stopped"
+        assert writes == len(bao.writes())
+        assert night.youtrack.writes() and night.telegram.messages and night.cluster.pushes()
+
+    def test_it_follows_a_night_whose_plan_failed(self):
+        kinds = {**KINDS, "random": RandomLike(Tool("t", Journal(), fail=1))}
+        night = Night(world(due=(LEAF,)), kinds=kinds)
+        seen = []
+        night.backup.taking = lambda: seen.append(flight_of(night.bao, LEAF))
+        assert night() == 0
+        assert seen == [None]  # rolled back by then
+
+    def test_one_that_failed_is_on_the_card_and_in_telegram_also_on_a_quiet_night(self):
+        night = Night(world(due=()))
+        night.backup = FakeBackup(REFUSED)
+        assert night() == 0  # neither the outcome nor the exit status is the backup's
+        assert night.cluster.pushgateway.value("nightly", "secret_rotator_run_success") == 1
+        assert f"backup: {REFUSED}" in night.lines
+        assert night.telegram.messages == [
+            f"Secret rotation, 2026-10-05\nThe backup failed, and the next run takes it again:\n"
+            f"• {REFUSED}"
+        ]
+        assert night.card()["description"].endswith(
+            f"### Backup\n- {REFUSED}; the next run tries again"
+        )
+
+    def test_it_stands_beside_what_the_night_rotated_and_undoes_none_of_it(self):
+        night = Night()
+        night.backup = FakeBackup(REFUSED)
+        assert night() == 0
+        assert state_of(night.bao, LEAF).stamps["token"] == TODAY.isoformat()
+        (digest,) = night.telegram.messages
+        assert "Rotated 2:" in digest and REFUSED in digest
+
+    def test_the_next_night_s_takes_it_off_the_card(self):
+        night = Night(world(due=()))
+        night.backup = FakeBackup(REFUSED)
+        night()
+        night.backup = FakeBackup()
+        night(now=NOW + DAY)
+        issue = night.card()
+        assert issue["description"].endswith("Nothing is open.")
+        assert issue["comments"][-1].startswith("2026-10-06: 0 new, 1 resolved.")
+
+    def test_on_a_night_that_found_the_lock_held_it_is_added_to_the_open_card(self):
+        bao = world(due=())
+        bao.leaves[STRAY] = {"data": {"x": "SECRET-stray"}, "meta": dict(NOT_ANNOTATED)}
+        night = Night(bao)
+        night()
+        before = night.card()["description"]
+        assert f"`{STRAY}`" in before
+        locked(bao)
+        night.backup = FakeBackup(REFUSED)
+        assert night(now=NOW + DAY) == 0
+        issue = night.card()
+        item = f"{REFUSED}; the next run tries again"
+        assert issue["description"] == f"{before}\n\n### Backup\n- {item}"
+        assert issue["comments"] == [f"2026-10-06: 1 new, 0 resolved.\n\nNew:\n- {item}"]
+        lock_message, message = night.telegram.messages[-2:]
+        assert "it ran nothing tonight" in lock_message
+        assert message == f"The backup failed, and the next run takes it again:\n• {REFUSED}"
+        # The next night that has a list writes the card from it.
+        bao.leaves[LOCK_LEAF]["data"] = {}
+        night.backup = FakeBackup()
+        night(now=NOW + 2 * DAY)
+        assert night.card()["description"] == before.replace("2026-10-05", "2026-10-07")
+
+    def test_on_such_a_night_with_no_card_open_it_makes_one(self):
+        night = Night(locked(world()))
+        night.backup = FakeBackup(REFUSED)
+        assert night() == 0
+        assert REFUSED in night.card()["description"]
+
+    def test_on_such_a_night_a_backup_that_succeeds_leaves_the_card_alone(self):
+        night = Night(locked(world()))
+        night()
+        assert night.youtrack.requests == [] and len(night.telegram.messages) == 1

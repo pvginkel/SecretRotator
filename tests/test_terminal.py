@@ -1,7 +1,7 @@
 """The terminal front end (design §4.4): `plan <path>` prints a leaf's plans; `run <path>` runs one
 with prompts — a hidden credential with its shape question, Reveal, Retry/Abort/Details after a
-failure, the rollback, a plan taken up where it stopped, and a dead holder's lock broken. No value
-reaches the output but by Reveal."""
+failure, the rollback, a plan taken up where it stopped, a dead holder's lock broken, and the backup
+after a plan, whatever became of it. No value reaches the output but by Reveal."""
 
 import datetime
 import io
@@ -12,9 +12,10 @@ import termios
 import threading
 
 import pytest
+from fake_backup import BOTH, REFUSED, FakeBackup
 from fake_openbao import WRITTEN_AT
 from fixtures import edit, fields_of
-from plans import COPY, LEAF, client, fake_of, flight_of, state_of
+from plans import COPY, LEAF, ConfirmFirst, client, fake_of, flight_of, state_of
 from test_kinds import ACTIVATE_NONE, KINDS, SEAL, TRELLO, WIFI, store_of
 
 from secret_rotator import terminal
@@ -39,9 +40,18 @@ def output(con):
     return con.stdout.getvalue()
 
 
-def run(bao, leaf, *answers, kinds=KINDS):
+def run(bao, leaf, *answers, kinds=KINDS, backup=None, notify=None):
     con = console(*answers)
-    code = terminal.run_leaf(client(bao), leaf, kinds, con, holder="run test", today=TODAY)
+    code = terminal.run_leaf(
+        client(bao),
+        leaf,
+        kinds,
+        con,
+        holder="run test",
+        today=TODAY,
+        notify=notify,
+        backup=backup or FakeBackup(),
+    )
     return code, output(con)
 
 
@@ -361,10 +371,7 @@ class TestTelegram:
         bao = fake_of(store_of(**ACTIVATE_NONE))
         kinds = kinds_with(Wrapped(Flaky(undo_fail=1)))
         told = []
-        con = console("y", "a", "y", "r")
-        code = terminal.run_leaf(
-            client(bao), LEAF, kinds, con, holder="run test", today=TODAY, notify=told.append
-        )
+        code, _ = run(bao, LEAF, "y", "a", "y", "r", kinds=kinds, notify=told.append)
         assert code == 0
         assert told == [
             f"In `secret-rotator run {LEAF}`: The random plan of {LEAF} (token) failed at do the "
@@ -538,3 +545,76 @@ def test_the_tool_part_names_copies_and_activation():
     store = store_of(**ACTIVATE_NONE)
     plan = make(KINDS, LEAF, "random", ["token"], audit(store))
     assert tool_part(plan.target) == "writes it to the leaf and its 1 copy"
+
+
+class TestTheBackup:
+    """What `run <path>` ends with once it tried a plan."""
+
+    def ended(self, *answers, kinds=KINDS, bao=None, backup=None):
+        """The exit status, the output from the backup on, and how often it was taken."""
+        backup = backup or FakeBackup()
+        bao = bao or fake_of(store_of(**ACTIVATE_NONE))
+        code, out = run(bao, LEAF, *answers, kinds=kinds, backup=backup)
+        at = out.find("backup: ")
+        return code, out[at:].splitlines() if at >= 0 else [], backup.taken
+
+    def test_it_follows_a_plan_done_or_cancelled(self):
+        assert self.ended("y") == (0, BOTH, 1)
+        kinds = kinds_with(ConfirmFirst())
+        assert self.ended("y", "a", "y", kinds=kinds) == (0, BOTH, 1)
+
+    def test_it_follows_a_plan_rolled_back_or_left_failed(self):
+        kinds = kinds_with(Wrapped(Flaky()))
+        assert self.ended("y", "a", "y", kinds=kinds) == (0, BOTH, 1)
+        kinds = kinds_with(Wrapped(Flaky()))
+        assert self.ended("y", "x", kinds=kinds) == (1, BOTH, 1)
+
+    def test_it_follows_a_plan_left_in_flight(self):
+        kinds = kinds_with(Wrapped(CHECK))
+        assert self.ended("y", "x", kinds=kinds) == (0, BOTH, 1)
+
+    def test_a_retry_and_the_attempt_before_it_have_one(self):
+        kinds = kinds_with(Wrapped(Flaky()))
+        assert self.ended("y", "r", kinds=kinds) == (0, BOTH, 1)
+
+    def test_it_follows_a_plan_the_input_s_end_or_ctrl_c_left(self):
+        kinds = kinds_with(Wrapped(Flaky()))
+        assert self.ended("y", kinds=kinds) == (1, BOTH, 1)  # at the menu, no answer
+        kinds = kinds_with(Wrapped(Interrupted()))
+        assert self.ended("y", kinds=kinds) == (1, BOTH, 1)
+
+    def test_a_run_that_tried_no_plan_takes_none(self):
+        assert self.ended("n") == (0, [], 0)
+        bao = fake_of(store_of(**ACTIVATE_NONE))
+        assert run(bao, "no/such/leaf", backup=(backup := FakeBackup()))[0] == 1
+        assert backup.taken == 0
+        Lock(client(bao), "run x on c1, pid 1").take("a plan")
+        assert self.ended("y", "n", bao=bao) == (1, [], 0)  # its lock is not broken
+
+    def test_a_plan_taken_up_and_left_where_it_stood_has_had_its_own(self):
+        bao = fake_of(store_of(**ACTIVATE_NONE))
+        kinds = kinds_with(Wrapped(CHECK))
+        assert self.ended("y", "x", kinds=kinds, bao=bao) == (0, BOTH, 1)
+        assert self.ended("x", kinds=kinds, bao=bao) == (0, [], 0)
+        assert self.ended("r", "d", kinds=kinds, bao=bao) == (0, BOTH, 1)
+
+    def test_one_that_failed_is_on_the_screen_and_in_telegram_and_changes_no_exit_status(self):
+        told = []
+        backup = FakeBackup(REFUSED)
+        bao = fake_of(store_of(**ACTIVATE_NONE))
+        code, out = run(bao, LEAF, "y", backup=backup, notify=told.append)
+        assert code == 0
+        assert out.endswith(f"Done: token of {LEAF} rotated.\nbackup: {REFUSED}\n")
+        assert told == [
+            f"In `secret-rotator run {LEAF}`: The backup failed, and the next run takes it again:"
+            f"\n• {REFUSED}"
+        ]
+
+    def test_ctrl_c_in_it_leaves_the_rest_and_changes_no_exit_status(self):
+        def interrupt():
+            raise KeyboardInterrupt
+
+        backup = FakeBackup(taking=interrupt)
+        code, out = run(fake_of(store_of(**ACTIVATE_NONE)), LEAF, "y", backup=backup)
+        assert code == 0
+        assert out.endswith("\nInterrupted in the backup. The next run takes it.\n")

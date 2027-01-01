@@ -20,20 +20,22 @@ up — is its own leaf, `kv/rotator/state`, never a secret leaf's metadata.
 | `secret-rotator audit [--keys FILE]` | Checks every leaf against the annotation contract, and against the prd cluster: whether an ExternalSecret still references each `eso/prd/*` leaf or a copy of it, and whether each workload an `activate` names exists. Offline with `--keys`: the seed over FILE's key names, without the cluster. |
 | `secret-rotator annotate [--apply]` | Makes each seed leaf's custom metadata exactly its `rotation_<key>` entries by metadata patch: it adds or changes the entries, removes every other key, sets an automatic leaf's `max_versions` to 20, and creates the marker leaves the seed declares. A dry run without `--apply` lists every write. With and without `--apply`, it names each key the seed may have forgotten: one without fields of its own, on a leaf of several keys, that takes a default kind which any added key would take. |
 | `secret-rotator plan <path> [--keys FILE [--snapshot FILE]]` | Prints the leaf's plans and executes nothing. Offline with `--keys`; with `--snapshot`, the audit's checks against the cluster, the ExternalSecrets the plan syncs and the workloads it rolls out come from FILE, a read-only snapshot of the prd cluster's ExternalSecrets, Deployments, StatefulSets and DaemonSets (`plan --help` prints the `kubectl get` that takes it). Without it, an offline plan that reads the cluster cannot be built: one of a leaf activated through the cluster, or of a `terraform` marker. |
-| `secret-rotator run <path>` | Runs one plan of the leaf in the terminal, its operator steps as prompts. A plan a failure stopped offers Retry, Abort (roll back) and Details. Then pushes the run state's metrics. |
-| `secret-rotator ui` | The operator's terminal UI. It lists every plan with an operator step as a box, due or not: the plans in flight and failed first, then by when they fall due, the earliest first, then those of keys without a due date. It runs one plan at a time as a wizard: each operator step is a screen, and the tool steps between them show their progress. An `external` key's box shows the key's notes and Done, which stamps it. `f` narrows the list to the selected box's type, a `manual` key's credential type or else its kind. |
-| `secret-rotator run` | The nightly run. It ends by pushing its metrics. |
+| `secret-rotator run <path>` | Runs one plan of the leaf in the terminal, its operator steps as prompts. A plan a failure stopped offers Retry, Abort (roll back) and Details. Then takes the backup, and pushes the run state's metrics. |
+| `secret-rotator ui` | The operator's terminal UI. It lists every plan with an operator step as a box, due or not: the plans in flight and failed first, then by when they fall due, the earliest first, then those of keys without a due date. It runs one plan at a time as a wizard: each operator step is a screen, and the tool steps between them show their progress. An `external` key's box shows the key's notes and Done, which stamps it. `f` narrows the list to the selected box's type, a `manual` key's credential type or else its kind. Each plan that has ended is followed by the backup. |
+| `secret-rotator run` | The nightly run. After its plans it takes the backup, in a dry run too, then posts the card and the digest, and pushes its metrics. |
 | `secret-rotator stamp <path> <key> [--rotated-at DATE] [--expires-at DATE \| --clear-expires-at]` | Sets the key's rotation stamp in the run state to the date its current value was written, for a value written outside a rotation; sets or clears the `expires_at` in its entry. Takes at least one option. Then pushes the run state's metrics. |
+| `secret-rotator render` | Leaves srviac's `/etc/iac/secrets.yaml`, each `!bao` reference replaced by the value OpenBao holds, in `/dev/shm/secrets.yaml` of its container, mode 0600, and uploads and prints nothing. |
 
-Exit status: 0 on success, 1 on a finding or a failure, 2 on a usage error. No output carries a
-secret value.
+Exit status: 0 on success, 1 on a finding or a failure, 2 on a usage error; a backup that failed
+changes none. No output carries a secret value.
 
 The live commands log in to OpenBao at `https://secrets.home:8200` with the `rotator` AppRole, from
-`SECRET_ROTATOR_ROLE_ID` and `SECRET_ROTATOR_SECRET_ID`. All but `annotate` and `stamp` also read
-the prd cluster with the ServiceAccount token in `SECRET_ROTATOR_K8S_TOKEN`; a plan that rotates
-that token switches the running command to the new one before it deletes the old. `run` and `stamp`
-push their metrics with that token; `stamp` without it stamps all the same. The rotator has no
-identity on the dev cluster: the `k8s-sa-token` and `cephx` kinds, and `approle` for `eso-dev`'s
+`SECRET_ROTATOR_ROLE_ID` and `SECRET_ROTATOR_SECRET_ID`; `render` takes any AppRole there that reads
+the file's references, such as srviac's own, `iac-agent`. All but `annotate`, `stamp` and `render`
+also read the prd cluster with the ServiceAccount token in `SECRET_ROTATOR_K8S_TOKEN`; a plan that
+rotates that token switches the running command to the new one before it deletes the old. `run` and
+`stamp` push their metrics with that token; `stamp` without it stamps all the same. The rotator has
+no identity on the dev cluster: the `k8s-sa-token` and `cephx` kinds, and `approle` for `eso-dev`'s
 Secret there, reach its apiserver with the dev write token the KubeCoder catalog holds
 (`devcluster`). The AppRole is bound to srviac's address, so they run on srviac, in the `iac`
 container:
@@ -47,7 +49,7 @@ Ansible's playbooks and the rotator's own `ssh` log in to hosts as `ansible` wit
 container starts. In a plan with a step that logs in as `ansible` (`Step.logs_in`), the executor
 rewrites that file from the leaf before each step, undo and re-run (`ansiblekey`): a plan that
 rotates the key switches the running command to the new key at its `kv.write`, and back at that
-write's undo.
+write's undo. The backup does the same before each of its parts.
 
 srvk8sdev, the dev cluster's VM, is off by default, wrkdev may be off, and a scratch VM may be off
 or not exist. A plan with a step on such VMs (`Step.vms`) starts with a `vm.start` of each, which
@@ -77,6 +79,32 @@ be built.
 The UI starts with `ssh -t ansible@srviac secret-rotator-ui` (Ansible `support/iac-agent/bin/`),
 which runs it in srviac's tmux session `secret-rotator`: a lost SSH session leaves the UI running
 there, and the same command reattaches to it.
+
+## The backup
+
+Every run ends with a backup (`backup`), so that a store restored from it has every rotation and a
+cold boot is one decrypt. It follows the nightly run, one that rotated nothing, a dry run and one
+that found the lock held included; `run <path>`, whatever became of its plan; and each plan that has
+ended in the UI, where no other plan starts and the app does not quit until it has ended. A plan
+tried in the UI that quitting leaves failed or in flight has its backup first. A run that `paused`
+stopped and a `run <path>` that tried no plan take none. It has two parts, each tried whatever
+became of the other:
+
+- **The snapshot.** It starts `openbao-backup.service` (Ansible's `openbao` role) on the hosts of the
+  inventory's group `openbao`, one after the other, until one has uploaded, which its log says: a
+  follower exits 0 and uploads nothing.
+- **The rendered `secrets.yaml`.** It reads `/etc/iac/secrets.yaml` on srviac over SSH, puts the
+  value OpenBao holds in the place of each reference (`secretsfile`) and uploads the file to
+  backup-server's scope `srviac-secrets`, always as `secrets.yaml` and valid for 52 hours.
+  backup-server encrypts it as it arrives. The upload token comes from backup-server's credentials
+  API, with the management token of `kv/eso/prd/storage/prd/backup-server`. A reference that does not
+  resolve, and a file without any, which is a cold boot's, upload nothing.
+
+Each part is a line of the output: `backup: <part> is uploaded …`, or `backup: <part> is not
+uploaded: <why>`. What failed is also on the standing card, for a nightly run, and in Telegram. A
+failed backup undoes no rotation and changes no exit status, and the next run takes both parts again.
+A night that found the lock held has no list to write the card from, so it adds what failed to the
+card and leaves the rest of it as it was.
 
 ## How it ships and runs
 
@@ -132,9 +160,10 @@ series `metrics.HELP` names.
   which also runs a command in a VM through its guest agent (`vmsteps`), the reader of the Ansible
   inventory (`inventory`), the reach of the dev cluster (`devcluster`) and the parsing of a
   kubeconfig (`kubeconfig`), the key file the rotator logs in as `ansible` with, which follows its
-  leaf, and srviac's own copy of that key (`ansiblekey`), the nightly run (`nightly`), the standing
-  card, the metrics (`metrics`), and the clients for OpenBao, Kubernetes, Jenkins, GitHub, YouTrack
-  and Telegram.
+  leaf, and srviac's own copy of that key (`ansiblekey`), the nightly run (`nightly`), the backup
+  (`backup`) and the rendering of srviac's `secrets.yaml` (`secretsfile`), the standing card, the
+  metrics (`metrics`), and the clients for OpenBao, Kubernetes, Jenkins, GitHub, YouTrack and
+  Telegram.
 - `src/secret_rotator/exchange.py` is the one place that sends an HTTP request: every client, the
   core's and a kind's, builds its own and sends it there, and no other module may import
   `urllib.request` or `http.client` (`tests/test_exchange.py`). It also has the one rule for what a
@@ -201,9 +230,11 @@ run them there: `ruff check`, `ruff format --check` and `pytest`. The tests driv
 the cluster with Argo CD's Applications and the Pushgateway behind it, CloudNativePG with its
 Postgres login, Keycloak, Jenkins, Grafana, YouTrack and its Hub, Telegram, step-ca, GitHub,
 Home Assistant, Google, Elasticsearch, KubeCoder's controller, `ansible-playbook`, `ssh` and
-step-cli, the PVE nodes' `pvesh` and `qm`, the Ceph CLI in a Ceph VM and RGW's admin API, never a
-live system: `tests/conftest.py` fails a test that runs the real `ssh`, and gives every test
-`tests/inventory.yml` in place of the Ansible clone's inventory. `tests/answers.py` has the HTTP
+step-cli, the PVE nodes' `pvesh` and `qm`, the Ceph CLI in a Ceph VM, RGW's admin API and
+backup-server, never a live system: `tests/conftest.py` fails a test that runs the real `ssh` or
+writes the Ansible key file of the machine it runs on, and gives every test `tests/inventory.yml` in
+place of the Ansible clone's inventory. A run in a test takes its backup from
+`tests/fake_backup.py`. `tests/answers.py` has the HTTP
 answers no fake gives of itself, such as a write that takes effect and is answered with no JSON.
 `tests/fake_ansible_playbook.py` stands in for `ansible-playbook` by named scenario; its `rotate`
 scenario plays `rotate-ansible-key.yml` on a simulated estate, logins with the controller's key

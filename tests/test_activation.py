@@ -11,6 +11,7 @@ import datetime
 import io
 
 import pytest
+from fake_backup import FakeBackup
 from fake_cluster import FakeCluster, externalsecret, pod_spec, workload
 from fixtures import edit
 from plans import (
@@ -437,6 +438,7 @@ class TestCommands:
             holder="run test",
             today=datetime.date(2026, 10, 5),
             cluster=Cluster(FakeCluster().kube()),
+            backup=FakeBackup(),
         )
         out = con.stdout.getvalue()
         assert code == 1, out
@@ -448,7 +450,14 @@ class TestCommands:
         cluster = Cluster(FakeCluster().kube())
         today = datetime.date(2026, 10, 5)
         code = terminal.run_leaf(
-            client(bao), LEAF, KINDS, con, holder="run test", today=today, cluster=cluster
+            client(bao),
+            LEAF,
+            KINDS,
+            con,
+            holder="run test",
+            today=today,
+            cluster=cluster,
+            backup=FakeBackup(),
         )
         out = con.stdout.getvalue()
         assert code == 0, out
@@ -491,6 +500,7 @@ class TestAChangedCluster:
             holder="run test",
             today=self.TODAY,
             cluster=Cluster(fake.kube()),
+            backup=FakeBackup(),
         )
         return code, con.stdout.getvalue()
 

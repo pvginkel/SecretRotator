@@ -18,6 +18,7 @@ import struct
 from pathlib import Path
 
 import pytest
+from fake_backup import FakeBackup
 from fake_ceph import CAPS, FSID, MADE, FakeCeph, aes, session
 from fake_cluster import FakeCluster, externalsecret, snapshot, token_in, token_secret
 from fake_pve import PVE_NODES, FakePve, FakeVm
@@ -785,6 +786,7 @@ class Nights:
             switches,
             youtrack=lambda token: YouTrack(token, opener=self.youtrack),
             telegram=lambda token, chat: Telegram(token, chat, opener=self.telegram),
+            backup=FakeBackup(),
             out=self.lines.append,
             holder="run on srviac, pid 7",
             now=lambda: now + datetime.timedelta(microseconds=next(self.ticks)),

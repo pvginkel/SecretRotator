@@ -73,6 +73,7 @@ class Item:
     # of them finished.
     rollback: list[tuple[Step, Action]] | None = None
     undone: int = 0
+    backing_up: bool = False  # the backup that follows its plan runs
 
     @classmethod
     def of(cls, rotation: Rotation) -> "Item":

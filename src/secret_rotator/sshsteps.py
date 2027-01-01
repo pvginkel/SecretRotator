@@ -71,14 +71,29 @@ class Ssh:
     def run(self, host: str, remote: Sequence[str], stdin: str) -> Ran:
         """The remote command's exit code and output, stdout and stderr in one stream; code None:
         killed at the bound. ssh's own failures (unreachable, host key, login) exit 255."""
+        done = self._run(host, remote, stdin, subprocess.STDOUT)
+        return Ran(None, "") if done is None else Ran(done.returncode, done.stdout)
+
+    def read(self, host: str, remote: Sequence[str]) -> tuple[Ran, str]:
+        """A command that prints a secret: how it ended, as run has it but with its stderr alone,
+        and its stdout, which no error may hold."""
+        done = self._run(host, remote, "", subprocess.PIPE)
+        if done is None:
+            return Ran(None, ""), ""
+        return Ran(done.returncode, done.stderr), done.stdout
+
+    def _run(
+        self, host: str, remote: Sequence[str], stdin: str, stderr: int
+    ) -> subprocess.CompletedProcess | None:
+        """None: killed at the bound."""
         if not self.known_hosts.is_file():
             raise StepFailed(f"there is no homelab SSH host CA file at {self.known_hosts}")
         try:
-            done = subprocess.run(
+            return subprocess.run(
                 self.argv(host, remote),
                 input=stdin,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
+                stderr=stderr,
                 text=True,
                 timeout=self.bound,
                 start_new_session=True,
@@ -86,8 +101,7 @@ class Ssh:
         except FileNotFoundError:
             raise StepFailed(f"{self.command[0]} is not on the PATH") from None
         except subprocess.TimeoutExpired:
-            return Ran(None, "")
-        return Ran(done.returncode, done.stdout)
+            return None
 
 
 class SetPassword(Step):

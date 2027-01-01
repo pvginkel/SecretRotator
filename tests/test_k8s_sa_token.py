@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 import yaml
 from answers import garbled
+from fake_backup import FakeBackup
 from fake_cluster import (
     ADDR,
     ROTATOR,
@@ -766,6 +767,7 @@ class Nights:
             switches,
             youtrack=lambda token: YouTrack(token, opener=self.youtrack),
             telegram=lambda token, chat: Telegram(token, chat, opener=self.telegram),
+            backup=FakeBackup(),
             out=self.lines.append,
             holder="run on srviac, pid 7",
             now=lambda: now + datetime.timedelta(microseconds=next(self.ticks)),

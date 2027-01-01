@@ -10,6 +10,7 @@ import os
 import time
 
 import pytest
+from fake_backup import FakeBackup
 from fake_openbao import WRITTEN_AT
 from plans import client, fake_of, lock, put_flight, put_state, run_state, state_of
 from rich.text import Text
@@ -105,11 +106,16 @@ def executor_of(bao):
     return executor
 
 
-def app_of(bao, today=TODAY, now=NOW, rotations=None, notify=None):
+def app_of(bao, today=TODAY, now=NOW, rotations=None, notify=None, backup=None):
     rotations = listing(bao) if rotations is None else rotations
-    executor = executor_of(bao)
     return RotatorApp(
-        rotations, today=today, now=now, executor=executor, notify=notify, linger=0.05
+        rotations,
+        today=today,
+        now=now,
+        executor=executor_of(bao),
+        backup=backup or FakeBackup(),
+        notify=notify,
+        linger=0.05,
     )
 
 

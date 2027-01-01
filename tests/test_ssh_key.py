@@ -19,6 +19,7 @@ import urllib.error
 from pathlib import Path
 
 import pytest
+from fake_backup import FakeBackup
 from fake_cluster import FakeCluster
 from fake_github import CONTENTS_TOKEN, FakeGitHub
 from fake_pve import FakePve, FakeVm
@@ -894,6 +895,7 @@ class Nights:
             switches,
             youtrack=lambda token: YouTrack(token, opener=self.youtrack),
             telegram=lambda token, chat: Telegram(token, chat, opener=self.telegram),
+            backup=FakeBackup(),
             out=self.lines.append,
             holder="run on srviac, pid 7",
             now=lambda: NOW + datetime.timedelta(microseconds=next(self.ticks)),

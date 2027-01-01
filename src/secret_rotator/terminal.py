@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 
 from secret_rotator.ansiblekey import AnsibleKey
 from secret_rotator.audit import Audit, Leaf, audit, live_store
+from secret_rotator.backup import Backup
 from secret_rotator.cluster import Cluster
 from secret_rotator.console import Console
 from secret_rotator.executor import Abandon, Executor, Outcome, PlanMismatch, Stand
@@ -391,6 +392,15 @@ class Driver:
             elif guard(c, e):
                 return self.session.attempt(e.abort)
 
+    def back_up(self) -> None:
+        """The backup the command ends with. Ctrl-C leaves it, and the next run takes it."""
+        self.console.live("◐ back up")
+        try:
+            self.session.back_up()
+        except KeyboardInterrupt:
+            self.console.line()
+            self.console.line("Interrupted in the backup. The next run takes it.")
+
 
 def run_leaf(
     bao: OpenBao,
@@ -403,12 +413,14 @@ def run_leaf(
     cluster: Cluster | None = None,
     clock: Callable[[], float] = time.monotonic,
     notify: Callable[[str], None] | None = None,
+    backup: Backup,
     ansible_key: AnsibleKey | None = None,
 ) -> int:
-    """`run <path>`: the leaf's plan in flight, else the plan the operator picks, run to an end. 1
-    when it did not end with the plan done, rolled back, cancelled or left by the operator.
-    notify: where each failure is told in Telegram too. ansible_key: the rotator's Ansible key
-    file, which follows its leaf (Executor)."""
+    """`run <path>`: the leaf's plan in flight, else the plan the operator picks, run to an end,
+    then the backup, whatever became of the plan, unless nothing of one was tried. 1 when it did
+    not end with the plan done, rolled back, cancelled or left by the operator; the backup changes
+    nothing of that. notify: where each failure is told in Telegram too. ansible_key: the rotator's
+    Ansible key file, which follows its leaf (Executor)."""
     store = live_store(bao, runs=True)
     if leaf not in store:
         console.line(f"error: no leaf {leaf}")
@@ -416,6 +428,7 @@ def run_leaf(
     flight = store[leaf].flight
     result = audit(store, cluster, kinds, taking_up=leaf)
     plans, unplanned = of_leaf(leaf, store, result, kinds, cluster)
+    driver = None
     try:
         if flight is None:
             plan = choose(console, leaf, plans, unplanned, today)
@@ -447,13 +460,18 @@ def run_leaf(
             say=console.line,
             confirm=functools.partial(yes, console),
             notify=notify,
+            backup=backup,
             command=f"secret-rotator run {leaf}",
         )
         stand = Stand.FRESH if flight is None else executor.load()
-        return Driver(console, session).go(stand, store[leaf].state)
+        driver = Driver(console, session)
+        code = driver.go(stand, store[leaf].state)
     except (PlanMismatch, OpenBaoError, KubeError) as e:
         console.line(f"error: {e}")
-        return 1
+        code = 1
     except (EOFError, KeyboardInterrupt):
         console.line()
-        return 1
+        code = 1
+    if driver is not None and driver.executor.tried:
+        driver.back_up()
+    return code

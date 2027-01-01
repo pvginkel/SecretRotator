@@ -192,6 +192,7 @@ class Executor:
         self.kind = plan.target.kind
         self.failure: Finished | None = None  # the last failed line: Details, the Telegram message
         self.skip: Skipped | None = None  # why an unattended run skipped the plan
+        self.tried = False  # a run or an abort of this process took the lock and the plan up
         # What the end of the last run or abort did with the VMs the plan started and those left
         # up before it: one line each.
         self.settled: list[str] = []
@@ -237,10 +238,9 @@ class Executor:
         with self.lock.held(self.plan.name):
             outcome = None
             try:
-                if self.load() is Stand.ROLLING_BACK:
-                    outcome = self._roll_back()
-                else:
-                    outcome = self._advance()
+                stand = self.load()
+                self.tried = True
+                outcome = self._roll_back() if stand is Stand.ROLLING_BACK else self._advance()
             finally:
                 rolled_back_next = unattended and outcome is Outcome.FAILED
                 if not (rolled_back_next and self.abort_blocker() is None):
@@ -254,6 +254,7 @@ class Executor:
         with self.lock.held(self.plan.name):
             try:
                 stand = self.load()
+                self.tried = True
                 if stand is Stand.ROLLING_BACK:
                     raise AbortRefused("the rollback is under way: Retry continues it")
                 if stand is Stand.FRESH:

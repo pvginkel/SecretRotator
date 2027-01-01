@@ -96,6 +96,7 @@ class FakeOpenBao:
         self.broken = {}
         # role -> {"role_id", "secret_ids": {secret_id: {"accessor", "ttl" (seconds; 0: never)}}}
         self.approles = copy.deepcopy(approles or {})
+        self.tokens = {TOKEN}  # whose requests it takes; a login of an approle has token-of-<role>
         self.minted = 0
         self.refused_logins = set()  # roles whose logins it refuses, as a bound CIDR does
         # With a clock, TOKEN is refused from LEASE seconds after its last login, as OpenBao 2.5.4
@@ -133,7 +134,7 @@ class FakeOpenBao:
                     )
             return self.answer(400, {"errors": ["invalid role or secret ID"]})
         ended = self.token_ends is not None and self.clock() >= self.token_ends
-        if req.get_header("X-vault-token") != TOKEN or ended:
+        if req.get_header("X-vault-token") not in self.tokens or ended:
             return self.answer(403, {"errors": ["permission denied"]})
         if (method, path) in self.refuse:
             errors = ["1 error occurred:\n\t* permission denied\n\n"]

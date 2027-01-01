@@ -69,3 +69,10 @@ def failed(plan: str, keys: Iterable[str], step: str, error: str, *, rollback: b
     """The message of one failure, of a plan or of its rollback (design R66)."""
     what = f"The rollback of the {plan}" if rollback else f"The {plan}"
     return f"{what} ({', '.join(keys)}) failed at {step}: {error}"
+
+
+def backup_failed(parts: Iterable[str]) -> str:
+    """The message of a backup that failed: each part that did, as the backup says it
+    (Backup.take)."""
+    told = [f"• {part}" for part in parts]
+    return "\n".join(["The backup failed, and the next run takes it again:", *told])

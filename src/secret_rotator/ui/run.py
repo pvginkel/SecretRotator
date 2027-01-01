@@ -2,7 +2,7 @@
 attempt — a start, Resume, Retry or Abort — on a thread of its own, since the executor holds the
 lock while it waits on the operator (design §4.3). Its events, asks, lines and questions reach the
 app as messages; the app answers an ask or a question through answer(), which the thread waits
-on."""
+on. The backup that follows the plan runs the same way."""
 
 import queue
 import threading
@@ -11,6 +11,7 @@ from collections.abc import Callable
 from textual.app import App
 from textual.message import Message
 
+from secret_rotator.backup import Backup
 from secret_rotator.executor import Abandon, Executor, Outcome, Renderer
 from secret_rotator.model import Action, Event, Step
 from secret_rotator.plan import Plan
@@ -31,13 +32,19 @@ class Run:
         app: App,
         item: Item,
         executor_of: ExecutorOf,
+        backup: Backup,
         notify: Callable[[str], None] | None,
     ):
         self.app = app
         self.item = item
         self.executor = executor_of(item.rotation.plan, self)
         self.session = Session(
-            self.executor, say=self.say, confirm=self.confirm, notify=notify, command=COMMAND
+            self.executor,
+            say=self.say,
+            confirm=self.confirm,
+            notify=notify,
+            backup=backup,
+            command=COMMAND,
         )
         # The app's answer to the one ask or question outstanding.
         self.answers: queue.Queue = queue.Queue()
@@ -53,11 +60,18 @@ class Run:
         self.before = self.item.phase
         threading.Thread(target=self._main, args=(action,), daemon=True).start()
 
+    def back_up(self) -> None:
+        """The backup, through the session, on a thread of its own."""
+        threading.Thread(target=self._back_up, daemon=True).start()
+
     def answer(self, answer: dict[str, str] | Abandon | bool) -> None:
         self.answers.put(answer)
 
     def _main(self, action: Callable[[], Outcome]) -> None:
         self.app.post_message(Run.Ended(self, self.session.attempt(action)))
+
+    def _back_up(self) -> None:
+        self.app.post_message(Run.BackedUp(self, self.session.back_up()))
 
     # --- the executor's renderer and the session's front end, on the run's thread -------------
 
@@ -114,3 +128,11 @@ class Run:
             super().__init__()
             self.run = run
             self.outcome = outcome
+
+    class BackedUp(Message):
+        """failed: what did of the backup, a sentence a part."""
+
+        def __init__(self, run: "Run", failed: list[str]):
+            super().__init__()
+            self.run = run
+            self.failed = failed

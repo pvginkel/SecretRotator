@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, MutableMapping
 
 from secret_rotator.ansiblekey import AnsibleKey
 from secret_rotator.audit import live_store
+from secret_rotator.backup import Backup
 from secret_rotator.cluster import Cluster
 from secret_rotator.executor import Executor, Renderer
 from secret_rotator.listing import listed
@@ -31,9 +32,12 @@ def main(
     cluster: Cluster,
     today: datetime.date,
     notify: Callable[[str], None] | None,
+    *,
+    backup: Backup,
     ansible_key: AnsibleKey | None = None,
 ) -> int:
     """notify: where each failure is told in Telegram, None while no chat is committed.
+    backup: what follows each plan that has ended, and a tried one that quitting leaves unfinished.
     ansible_key: the rotator's Ansible key file, which follows its leaf (Executor): the UI outlives
     the rotations of other runs."""
     store = live_store(bao, runs=True)
@@ -48,5 +52,8 @@ def main(
 
     full_colour(os.environ)
     now = datetime.datetime.now().astimezone()
-    RotatorApp(rotations, today=today, now=now, executor=executor, notify=notify).run()
+    app = RotatorApp(
+        rotations, today=today, now=now, executor=executor, backup=backup, notify=notify
+    )
+    app.run()
     return 0

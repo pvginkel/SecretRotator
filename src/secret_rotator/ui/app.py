@@ -2,7 +2,10 @@
 selected one expanded, the footer with the filter on the selected box's type (R89), and a bar while
 the filter hides the running wizard's box (§7.5); a box's Start runs its plan as the wizard of
 §7.4, one plan at a time (§4.3), with Retry, Abort behind its guard, the rollback screen and
-Details (§4.5)."""
+Details (§4.5). A plan that has ended, done, rolled back or cancelled, is followed by the backup:
+its box shows the outcome at once and that the backup runs, and until that ends no plan starts or
+goes on. A failed attempt has not ended, so its Retry and its Abort wait for no backup; a plan
+tried here that quitting leaves failed or in flight has its backup then."""
 
 import datetime
 import time
@@ -15,6 +18,7 @@ from textual.screen import ModalScreen
 from textual.widget import Widget
 from textual.widgets import Input, Static
 
+from secret_rotator.backup import Backup
 from secret_rotator.executor import Abandon, Outcome
 from secret_rotator.listing import Rotation
 from secret_rotator.model import Action, Actor, Finished, Progress, Started
@@ -26,6 +30,7 @@ from secret_rotator.ui.collate import screen_of
 from secret_rotator.ui.item import Item, Line, LineState, Phase
 from secret_rotator.ui.run import ExecutorOf, Run
 from secret_rotator.ui.widgets import (
+    BACKING_UP,
     DIM,
     ERR,
     GREYED,
@@ -73,10 +78,15 @@ WAITS_DONE = "cannot mark it done while another rotation of its leaf is in fligh
 BUSY_DONE = "cannot mark it done while a different rotation is in progress"
 # What a box in flight cannot do while another runs (§7.5), by the buttons it shows.
 BUSY_OF = "cannot {} while a different rotation is in progress"
+# The same while a backup runs, a box's own included.
+BACKUP_OF = "cannot {} while the backup runs"
 NO_ROLLBACK = "no rollback: {}"  # why Abort is disabled: a finished step has no undo (§4.5)
 QUIT = "A step is running. Quit?"
 QUIT_RUN = "The rotation stays in flight and resumes at this step."
 QUIT_ROLLBACK = "The rollback stops at this step; Retry continues it."
+QUITS = "quits once the backup has ended"
+NOT_BACKED_UP = "The backup failed"  # the dialog's title
+NEXT_RUN = "No rotation is undone by it. The next run takes the backup again."
 ROLLING_BACK = "Rolling back"  # the rollback screen's title (§7.4)
 COPIED = 2.0  # seconds Copy reads `✓ Copied`
 CONTINUE = "app.press_button('continue')"
@@ -91,16 +101,17 @@ ENDED = {
     Outcome.ROLLED_BACK: Phase.ROLLED_BACK,
     Outcome.ROLLBACK_FAILED: Phase.ROLLBACK_FAILED,
 }
+OVER = (Outcome.DONE, Outcome.ROLLED_BACK, Outcome.CANCELLED)  # the plan has ended
 
 
 class RotatorApp(App[None]):
     """rotations: in the order listed, which it keeps for the session (§7.5). today: what the due
     texts count from; now: the time an in-flight box's time is told in, and its zone. executor:
-    a plan's executor for a renderer, under the session's lock. notify: where each failure is told
-    in Telegram, None while no chat is committed. linger: the seconds a done box shows `done`, and
-    a rolled-back one `rolled back`, before it leaves or is due again. A box in flight has its
-    executor loaded from OpenBao when the app is made: what its Abort rolls back, or where its
-    rollback stopped."""
+    a plan's executor for a renderer, under the session's lock. backup: what follows a plan. notify:
+    where each failure is told in Telegram, None while no chat is committed. linger: the seconds a
+    done box shows `done`, and a rolled-back one `rolled back`, once its backup has ended, before it
+    leaves or is due again. A box in flight has its executor loaded from OpenBao when the app is
+    made: what its Abort rolls back, or where its rollback stopped."""
 
     CSS_PATH = "app.tcss"
     TITLE = "secret-rotator ui"
@@ -131,6 +142,7 @@ class RotatorApp(App[None]):
         today: datetime.date,
         now: datetime.datetime,
         executor: ExecutorOf,
+        backup: Backup,
         notify: Callable[[str], None] | None = None,
         linger: float = 1.5,
     ) -> None:
@@ -139,6 +151,7 @@ class RotatorApp(App[None]):
         self.today = today
         self.now = now
         self.executor_of = executor
+        self.backup = backup
         self.notify = notify
         self.linger = linger
         self.items = {item.id: item for item in map(Item.of, rotations)}
@@ -147,7 +160,7 @@ class RotatorApp(App[None]):
         self.filtered: str | None = None  # the type the list is narrowed to; only f changes it
         self.done_count = 0
         self.runs: dict[str, Run] = {}  # a box's, from its first start, or from the start
-        self.active: Run | None = None  # the one plan running (§4.3)
+        self.active: Run | None = None  # the one plan running (§4.3), or its backup
         self.drafts: dict[str, dict[str, str]] = {}  # a credential screen's entries, by box
         self._quitting = False  # the run is being ended so the app can exit
         self._focus_into: str | None = None  # this box's first control takes focus once it can
@@ -162,7 +175,7 @@ class RotatorApp(App[None]):
 
     def run_of(self, item: Item) -> Run:
         if item.id not in self.runs:
-            self.runs[item.id] = Run(self, item, self.executor_of, self.notify)
+            self.runs[item.id] = Run(self, item, self.executor_of, self.backup, self.notify)
         return self.runs[item.id]
 
     # --- layout -------------------------------------------------------------
@@ -196,9 +209,13 @@ class RotatorApp(App[None]):
         """The boxes the list shows, in its order: every one, or the filter's type's."""
         return [rid for rid in self.order if self.filtered in (None, self.items[rid].rotation.type)]
 
+    def backs_up(self) -> bool:
+        return self.active is not None and self.active.item.backing_up
+
     def hides_run(self) -> bool:
         """The filter hides the box of the plan running (§7.5)."""
-        return self.active is not None and self.active.item.id not in self.shown()
+        running = self.active is not None and not self.backs_up()
+        return running and self.active.item.id not in self.shown()
 
     def similar(self) -> int:
         """The boxes of the selected box's type, it included: what `f` keeps."""
@@ -219,13 +236,15 @@ class RotatorApp(App[None]):
     def _refresh_status(self) -> None:
         """The status bar, the bar saying the filter hides the running wizard's box, and the
         footer, whose filter label follows the selection."""
-        self.query_one("#status", StatusBar).update(
-            Text.assemble(
-                (" secret-rotator ui ", f"bold {HEAD}"),
-                ("│ ", DIM),
-                f"{self.waiting()} waiting · {self.done_count} done this session",
-            )
+        status = Text.assemble(
+            (" secret-rotator ui ", f"bold {HEAD}"),
+            ("│ ", DIM),
+            f"{self.waiting()} waiting · {self.done_count} done this session",
         )
+        if self.backs_up():
+            status.append(" │ ", style=DIM)
+            status.append(QUITS if self._quitting else BACKING_UP)
+        self.query_one("#status", StatusBar).update(status)
         self.query_one("#hidden-run", HiddenRunNotice).display = self.hides_run()
         self.query_one("#footer", Static).update(self.footer())
 
@@ -364,20 +383,21 @@ class RotatorApp(App[None]):
         item = box.item
         if item.phase is Phase.DUE:
             if item.external:
-                why = self.blocked(item, BUSY_DONE, WAITS_DONE)
+                why = self.blocked(item, BUSY_DONE, WAITS_DONE, "mark it done")
                 return [ButtonSpec(True, "Done", "done", not why, why)]
-            why = self.blocked(item, BUSY, WAITS)
+            why = self.blocked(item, BUSY, WAITS, "start a rotation")
             return [ButtonSpec(True, "Start", "start", not why, why)]
         run = self.runs[item.id]
-        busy = self.active is not None and self.active is not run
+        busy = not self.free_for(run)
+        busy_of = BACKUP_OF if self.backs_up() else BUSY_OF
         details = ButtonSpec(False, "Details", "details")
         if item.phase is Phase.ROLLBACK_FAILED:  # the rollback is an abort already
-            why = BUSY_OF.format("retry") if busy else ""
+            why = busy_of.format("retry") if busy else ""
             return [ButtonSpec(True, "Retry", "retry", not why, why), details]
         if item.phase in (Phase.FAILED, Phase.IN_FLIGHT):
             verb = "retry" if item.phase is Phase.FAILED else "resume"
             blocker = run.executor.abort_blocker()
-            why = BUSY_OF.format(verb if blocker else f"{verb} or abort") if busy else ""
+            why = busy_of.format(verb if blocker else f"{verb} or abort") if busy else ""
             first = ButtonSpec(True, verb.capitalize(), verb, not why, why)
             abort = self._abort_spec(blocker, why)
             return [first, abort, details] if item.phase is Phase.FAILED else [first, abort]
@@ -410,9 +430,15 @@ class RotatorApp(App[None]):
         why = NO_ROLLBACK.format(blocker) if blocker else busy
         return ButtonSpec(False, "Abort", "abort", not why, why)
 
-    def blocked(self, item: Item, busy: str, waits: str) -> str:
-        """Why the due box's plan cannot start: another plan runs, or its leaf has another in
-        flight; '' when it can."""
+    def free_for(self, run: Run) -> bool:
+        """Whether the run's plan may go on or be aborted: no other plan runs, nor a backup."""
+        return self.active is None or (self.active is run and not run.item.backing_up)
+
+    def blocked(self, item: Item, busy: str, waits: str, what: str) -> str:
+        """Why the due box's plan cannot start, or do what: another plan or a backup runs, or its
+        leaf has another in flight; '' when it can."""
+        if self.backs_up():
+            return BACKUP_OF.format(what)
         if self.active is not None:
             return busy
         return waits if self.waits(item) else ""
@@ -674,7 +700,7 @@ class RotatorApp(App[None]):
         """Abort's guard (§4.5): one question, then the rollback, or a cancel while nothing has
         mutated."""
         run = self.runs[item.id]
-        if self.active not in (None, run) or run.executor.abort_blocker():
+        if not self.free_for(run) or run.executor.abort_blocker():
             self.bell()
             return
         question = abort_question(run.executor)
@@ -685,7 +711,7 @@ class RotatorApp(App[None]):
         stopped, its undo run (Executor.stop); a plan not running, by an attempt of its own.
         Abort empties the fields."""
         run = self.runs[item.id]
-        if self.active not in (None, run) or run.executor.abort_blocker():
+        if not self.free_for(run) or run.executor.abort_blocker():
             self.bell()
             return
         self.drafts.pop(item.id, None)
@@ -835,10 +861,10 @@ class RotatorApp(App[None]):
 
     def on_run_ended(self, message: Run.Ended) -> None:
         """outcome None: the session said why it got to none; the box stands where it did unless
-        a step started, which leaves it failed, in its rollback if it was rolling back. Quitting,
-        the app exits once the plan is left."""
+        a step started, which leaves it failed, in its rollback if it was rolling back. A plan that
+        has ended is followed by its backup; the box of one cancelled is due again meanwhile.
+        Quitting, a plan tried here and left unfinished is too, and the app exits after it."""
         run, item = message.run, message.run.item
-        self.active = None
         run.aborting = False
         if message.outcome is not None:
             item.phase = ENDED[message.outcome]
@@ -847,17 +873,43 @@ class RotatorApp(App[None]):
         else:
             rolling = item.phase is Phase.ROLLING_BACK
             item.phase = Phase.ROLLBACK_FAILED if rolling else Phase.FAILED
+        self.active = None
+        if message.outcome in OVER:
+            self._back_up(run)
+        elif self._quitting:
+            self._leave()
+            return
+        if item.phase is Phase.DUE:
+            self._due_again(item)
+        else:
+            self._changed(item)
+
+    def _back_up(self, run: Run) -> None:
+        """Nothing starts or goes on until it has ended: it takes the one place a plan runs in."""
+        self.active = run
+        run.item.backing_up = True
+        run.back_up()
+
+    def on_run_backed_up(self, message: Run.BackedUp) -> None:
+        """What failed of it is shown until the operator closes it, since the box may leave and the
+        app exit."""
+        item = message.run.item
+        item.backing_up = False
+        self.active = None
+        self._changed(item)
+        if message.failed:
+            text = "\n\n".join([*message.failed, NEXT_RUN])
+            self.push_screen(DetailsModal(NOT_BACKED_UP, text), lambda _: self._after_backup(item))
+        else:
+            self._after_backup(item)
+
+    def _after_backup(self, item: Item) -> None:
         if self._quitting:
             self.exit()
-            return
-        if item.phase is Phase.DONE:
+        elif item.phase is Phase.DONE:
             self.set_timer(self.linger, lambda: self._remove(item))
         elif item.phase is Phase.ROLLED_BACK:
             self.set_timer(self.linger, lambda: self._due_again(item))
-        elif item.phase is Phase.DUE:
-            self._due_again(item)
-            return
-        self._changed(item)
 
     def _due_again(self, item: Item) -> None:
         """The box is due again, in place and still selected (design §7.3); when nothing waits, the
@@ -897,23 +949,39 @@ class RotatorApp(App[None]):
 
     def action_quit(self) -> None:
         """Quits; a plan running is left in flight where it is first, its lock released. While a
-        tool step runs it asks first (§4.5); while a question is open q does not stack another."""
+        tool step runs it asks first (§4.5); while a question is open q does not stack another. A
+        backup that runs, and the one a plan tried here and left unfinished still owes, end
+        first."""
         if isinstance(self.screen, ConfirmModal):
             return
-        if self.active is None or self.active.item.phase is Phase.WAITING:
+        if self.active is None or self.backs_up() or self.active.item.phase is Phase.WAITING:
             self._quit()
             return
         rolling = self.active.item.phase is Phase.ROLLING_BACK
         detail = QUIT_ROLLBACK if rolling else QUIT_RUN
         self.push_screen(ConfirmModal(QUIT, detail), lambda yes: self._quit() if yes else None)
 
+    def _leave(self) -> None:
+        """Exits, after the backup when a plan tried here is left failed or in flight."""
+        left = [r for r in self.runs.values() if r.executor.tried and r.item.in_flight]
+        if not left:
+            self.exit()
+            return
+        self._back_up(left[-1])
+        self._changed(left[-1].item)
+
     def _quit(self) -> None:
-        if self.active is None:
+        if self._quitting and self.active is None:  # its backup has ended
             self.exit()
             return
         self._quitting = True
+        if self.active is None:
+            self._leave()
+            return
         item = self.active.item
-        if item.phase is Phase.WAITING:
+        if item.backing_up:
+            self._refresh_status()
+        elif item.phase is Phase.WAITING:
             self.answer(item, Abandon.EXIT)
         else:
             self.active.executor.stop(Abandon.EXIT)

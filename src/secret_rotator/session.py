@@ -1,19 +1,21 @@
 """One plan run to an end by a front end, the same in `run <path>` and in the UI (design §4.5,
 §7.4): what the operator is offered where the plan stands — Resume, Retry, Abort behind its guard or
-its refusal reason, Details — what each does, the break of a dead holder's lock, and the Telegram
-message for every failure, of the plan or of its rollback (design R66). The front end shows the
-run and asks the operator; a front end whose event loop answers the renderer runs the executor and
-this off its own thread, and stops a running plan with Executor.stop."""
+its refusal reason, Details — what each does, the break of a dead holder's lock, the Telegram
+message for every failure, of the plan or of its rollback (design R66), and the backup that follows
+the plan (backup). The front end shows the run and asks the operator; a front end whose event loop
+answers the renderer runs the executor and this off its own thread, and stops a running plan with
+Executor.stop."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
+from secret_rotator.backup import Backup
 from secret_rotator.executor import AbortRefused, Executor, Outcome, PlanMismatch, Stand
 from secret_rotator.lock import Holder, LockError, LockHeld
 from secret_rotator.model import label
 from secret_rotator.openbao import OpenBaoError
-from secret_rotator.telegram import TelegramError, failed
+from secret_rotator.telegram import TelegramError, backup_failed, failed
 
 
 class Choice(StrEnum):
@@ -48,12 +50,14 @@ class Session:
         say: Callable[[str], None],
         confirm: Callable[[str], bool],
         notify: Callable[[str], None] | None,
+        backup: Backup,
         command: str,
     ):
         self.executor = executor
         self.say = say
         self.confirm = confirm
         self.notify = notify
+        self.backup = backup
         self.command = command
 
     def offer(self, stand: Stand) -> Offer:
@@ -104,6 +108,14 @@ class Session:
                 self.tell(outcome)
             return outcome
 
+    def back_up(self) -> list[str]:
+        """The backup that follows a plan tried here: each part is said, and what failed told in
+        Telegram too. What failed."""
+        failed = self.backup.take(self.say)
+        if failed and self.notify is not None:
+            self._notify(backup_failed(failed))
+        return failed
+
     def tell(self, outcome: Outcome) -> None:
         """The failure in Telegram."""
         failure, plan = self.executor.failure, self.executor.plan
@@ -114,6 +126,9 @@ class Session:
             failure.error,
             rollback=outcome is Outcome.ROLLBACK_FAILED,
         )
+        self._notify(text)
+
+    def _notify(self, text: str) -> None:
         try:
             self.notify(f"In `{self.command}`: {text}")
         except (OpenBaoError, TelegramError) as err:

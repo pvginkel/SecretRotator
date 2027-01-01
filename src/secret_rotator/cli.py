@@ -10,8 +10,9 @@ from pathlib import Path
 
 from secret_rotator import annotate as ann
 from secret_rotator import audit as aud
-from secret_rotator import metrics, nightly, provenance, registry, terminal, ui
-from secret_rotator.ansiblekey import AnsibleKey
+from secret_rotator import metrics, nightly, provenance, registry, secretsfile, terminal, ui
+from secret_rotator.ansiblekey import AnsibleKey, replace
+from secret_rotator.backup import Backup
 from secret_rotator.cluster import SNAPSHOT, Cluster, SnapshotError
 from secret_rotator.console import Console
 from secret_rotator.contract import (
@@ -23,8 +24,10 @@ from secret_rotator.contract import (
     load_entry,
     parse_date,
 )
+from secret_rotator.inventory import InventoryError
 from secret_rotator.kube import Kube, KubeError
 from secret_rotator.lock import holder_name, utcnow
+from secret_rotator.model import StepFailed
 from secret_rotator.openbao import OpenBao, OpenBaoError
 from secret_rotator.state import LeafState, State
 from secret_rotator.switches import Switches, SwitchesError
@@ -48,11 +51,11 @@ PRINT = functools.partial(print, flush=True)
 DESCRIPTION = """\
 Rotates the secrets of OpenBao's kv mount by their annotations (AnsibleSpecs
 secret-rotation/design.md). Live commands log in with the rotator's AppRole from
-SECRET_ROTATOR_ROLE_ID and SECRET_ROTATOR_SECRET_ID; but annotate and stamp, they read the
-prd cluster with the ServiceAccount token in SECRET_ROTATOR_K8S_TOKEN. run and stamp push their
-metrics to the Pushgateway with that token; stamp without it stamps all the same. No output
-carries a secret value. Exit status: 0 on success, 1 on a finding or a failure, 2 on a usage
-error."""
+SECRET_ROTATOR_ROLE_ID and SECRET_ROTATOR_SECRET_ID; but annotate, stamp and render, they read
+the prd cluster with the ServiceAccount token in SECRET_ROTATOR_K8S_TOKEN. run and stamp push
+their metrics to the Pushgateway with that token; stamp without it stamps all the same. run and
+ui end with a backup, whose failure changes no exit status. No output carries a secret value.
+Exit status: 0 on success, 1 on a finding or a failure, 2 on a usage error."""
 
 
 def iso_date(text: str) -> datetime.date:
@@ -127,7 +130,10 @@ def parser() -> argparse.ArgumentParser:
         "plan with no operator step run under the switches, a failed one rolled back, the digest "
         "and every failure in Telegram. With a path, takes up the leaf's plan in flight, else runs "
         "the plan picked from its plans, its operator steps as prompts. A value is entered at a "
-        "hidden prompt, never on the command line.",
+        "hidden prompt, never on the command line. Both end with a backup: the OpenBao nodes' "
+        "snapshot, and srviac's secrets.yaml rendered with the values OpenBao holds, each uploaded "
+        "to backup-server. A dry run takes it too, as does a nightly run that finds the lock held; "
+        "one the switches pause and a run that tried no plan take none.",
     )
     run.add_argument("path", nargs="?", help="the leaf, a path of the kv mount")
     run.set_defaults(keys=None, seed=None)
@@ -170,6 +176,15 @@ def parser() -> argparse.ArgumentParser:
         "date.",
     )
     ui_command.set_defaults(keys=None, seed=None)
+    render = commands.add_parser(
+        "render",
+        help="leave srviac's secrets.yaml, rendered, on this container's tmpfs, and upload nothing",
+        description=f"Writes {secretsfile.RENDERED}, mode 0600: srviac's {secretsfile.PATH} as it "
+        "stands there now, each !bao reference replaced by the value OpenBao holds, which is what "
+        "the backup uploads. Prints nothing. The AppRole may be any that reads the references and "
+        "the Ansible key's leaf, which srviac's own, iac-agent, does.",
+    )
+    render.set_defaults(keys=None, seed=None)
     return p
 
 
@@ -207,6 +222,7 @@ def main(
     switches: Callable[[], Switches] = load_switches,
     youtrack: Callable[[Callable[[], str]], YouTrack] = YouTrack,
     telegram: Callable[[str, int], Telegram] = Telegram,
+    backup: Callable[[OpenBao, AnsibleKey], Backup] = Backup,
     clock: Callable[[], float] = time.monotonic,
     source: Callable[[], str] = provenance.source,
 ) -> int:
@@ -226,7 +242,7 @@ def main(
             f"{ROLE_ID_ENV} and {SECRET_ID_ENV} are not set: the rotator's AppRole, "
             f"kv/iac/rotator-approle"
         )
-    reads_cluster = not offline and args.command not in ("annotate", "stamp")
+    reads_cluster = not offline and args.command not in ("annotate", "stamp", "render")
     if reads_cluster and not environ.get(K8S_TOKEN_ENV):
         p.error(
             f"{K8S_TOKEN_ENV} is not set: the secret-rotator ServiceAccount's token, "
@@ -241,7 +257,9 @@ def main(
             p.error(f"--rotated-at {args.rotated_at} is after today, {today}")
     try:
         if args.command == "run" and args.path is None:
-            return run_nightly(environ, opener, out, kube, switches(), youtrack, telegram, clock)
+            return run_nightly(
+                environ, opener, out, kube, switches(), youtrack, telegram, backup, clock
+            )
         kinds = registry.load() if args.command in ("audit", "plan", "run", "stamp", "ui") else {}
         if offline:
             store = ann.offline_store(args.keys, ann.load_seed(seed_path), out)
@@ -254,6 +272,9 @@ def main(
         bao = connect(environ, opener, clock)
         if seed is not None:
             return ann.run_apply(bao, seed, args.apply, out)
+        if args.command == "render":
+            replace(secretsfile.RENDERED, backup(bao, AnsibleKey()).rendered())
+            return 0
         if args.command == "stamp":
             code = run_stamp(
                 bao,
@@ -273,8 +294,17 @@ def main(
         cluster = Cluster(kube(environ[K8S_TOKEN_ENV]))
         if args.command in ("ui", "run"):
             notify = notifier(bao, switches().telegram_chat_id, telegram)
+            ansible_key = AnsibleKey()
             if args.command == "ui":
-                code = ui.main(bao, kinds, cluster, today, notify, ansible_key=AnsibleKey())
+                code = ui.main(
+                    bao,
+                    kinds,
+                    cluster,
+                    today,
+                    notify,
+                    backup=backup(bao, ansible_key),
+                    ansible_key=ansible_key,
+                )
                 metrics.push_state(bao, kinds, cluster.kube, out)
                 return code
             code = terminal.run_leaf(
@@ -286,7 +316,8 @@ def main(
                 today=today,
                 cluster=cluster,
                 notify=notify,
-                ansible_key=AnsibleKey(),
+                backup=backup(bao, ansible_key),
+                ansible_key=ansible_key,
             )
             metrics.push_state(bao, kinds, cluster.kube, out)
             return code
@@ -302,6 +333,9 @@ def main(
         SwitchesError,
         OpenBaoError,
         KubeError,
+        InventoryError,
+        secretsfile.SecretsFileError,
+        StepFailed,
         OSError,
     ) as e:
         out(f"error: {e}")
@@ -365,6 +399,7 @@ def run_nightly(
     switches: Switches,
     youtrack: Callable[[Callable[[], str]], YouTrack],
     telegram: Callable[[str, int], Telegram],
+    backup: Callable[[OpenBao, AnsibleKey], Backup],
     clock: Callable[[], float],
 ) -> int:
     """`run` without a path. paused stops it before it does anything (design §8) but push its run
@@ -385,6 +420,7 @@ def run_nightly(
             out(f"metrics: pushed {', '.join(pushed)}")
         return 0
     bao = connect(environ, opener, clock)
+    ansible_key = AnsibleKey()
     return nightly.run(
         bao,
         Cluster(kube(environ[K8S_TOKEN_ENV])),
@@ -392,8 +428,9 @@ def run_nightly(
         switches,
         youtrack=youtrack,
         telegram=telegram,
+        backup=backup(bao, ansible_key),
         out=out,
         holder=holder_name("run"),
         clock=clock,
-        ansible_key=AnsibleKey(),
+        ansible_key=ansible_key,
     )

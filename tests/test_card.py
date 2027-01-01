@@ -1,6 +1,6 @@
 """The standing card (design §3.3): the YouTrack client's search, creation, comment and rewrite, and
 the card's list — created with the first item, commented with what changed, untouched when nothing
-did."""
+did — and what a run without the current list adds to it."""
 
 import datetime
 
@@ -121,3 +121,70 @@ class TestTheList:
         fake = FakeYouTrack()
         post(fake, "`eso/a`: line one\n  line two")
         assert card.items_of(fake.issues[0]["description"]) == ["`eso/a`: line one line two"]
+
+
+D, E = "the OpenBao snapshot is not uploaded: x", "the rendered secrets.yaml is not uploaded: y"
+
+
+class TestAdd:
+    """What a run that has no current list does (add): every line of the card stays."""
+
+    def add(self, fake, *items, dry_run=False):
+        return card.add(
+            client(fake),
+            TAG,
+            client(fake).open_card(TAG),
+            Section("Backup", items),
+            today=TODAY + datetime.timedelta(days=1),
+            dry_run=dry_run,
+        )
+
+    def test_with_no_card_open_it_makes_one(self):
+        fake = FakeYouTrack()
+        posted, what = self.add(fake, D, E)
+        assert (posted.readable, what) == ("ANS-101", "ANS-101: created with 2 item(s)")
+        assert f"### Backup\n- {D}\n- {E}" in fake.issues[0]["description"]
+
+    def test_an_open_card_keeps_every_line_and_nothing_is_called_resolved(self):
+        fake = FakeYouTrack()
+        post(fake, A, B)
+        before = fake.issues[0]["description"]
+        assert self.add(fake, D)[1] == "ANS-101: 1 new, 2 left as they were"
+        issue = fake.issues[0]
+        assert issue["description"] == f"{before}\n\n### Backup\n- {D}"
+        assert issue["comments"] == [f"2026-10-06: 1 new, 0 resolved.\n\nNew:\n- {D}"]
+
+    def test_a_second_such_night_adds_only_what_the_card_lacks_under_the_same_heading(self):
+        fake = FakeYouTrack()
+        post(fake, A)
+        self.add(fake, D)
+        fake.issues[0]["description"] += f"\n\n### Manual rotations due\n- {C}"
+        writes = len(fake.writes())
+        assert self.add(fake, D)[1] == "ANS-101: nothing changed"
+        assert len(fake.writes()) == writes
+        self.add(fake, D, E)
+        assert fake.issues[0]["description"].endswith(
+            f"### Findings\n- {A}\n\n### Backup\n- {D}\n- {E}\n\n### Manual rotations due\n- {C}"
+        )
+
+    def test_a_card_with_nothing_open_no_longer_says_so(self):
+        fake = FakeYouTrack()
+        post(fake, A)
+        post(fake)
+        self.add(fake, D)
+        description = fake.issues[0]["description"]
+        assert "Nothing is open." not in description
+        assert description.endswith(f"opens a new one.\n\n### Backup\n- {D}")
+
+    def test_the_next_run_with_a_list_writes_the_card_from_it(self):
+        fake = FakeYouTrack()
+        post(fake, A, B)
+        self.add(fake, D)
+        assert post(fake, A, B)[1] == "ANS-101: 0 new, 1 resolved"
+        assert card.items_of(fake.issues[0]["description"]) == [A, B]
+
+    def test_the_mark_of_a_dry_run_stays_the_card_s(self):
+        fake = FakeYouTrack()
+        post(fake, A, dry_run=True)
+        self.add(fake, D)
+        assert card.is_dry_run(fake.issues[0]["description"])

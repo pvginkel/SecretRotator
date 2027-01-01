@@ -93,11 +93,11 @@ class Answer:
         return self.error(f"{self.what}: HTTP {self.status}{said}", self.status)
 
 
-def opener(context: ssl.SSLContext | None = None) -> Callable:
+def opener(context: ssl.SSLContext | None = None, timeout: int = TIMEOUT) -> Callable:
     """What opens a request over the network, a TLS certificate verified by the context, by default
-    against the system's CAs."""
+    against the system's CAs. timeout: the seconds it waits for an answer."""
     context = context or ssl.create_default_context()
-    return functools.partial(urllib.request.urlopen, context=context, timeout=TIMEOUT)
+    return functools.partial(urllib.request.urlopen, context=context, timeout=timeout)
 
 
 def send(

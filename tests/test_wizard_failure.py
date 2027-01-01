@@ -58,11 +58,11 @@ SEAL_ID = f"{SEAL}#seal-key"
 PAT_ID = f"{PAT}#token"
 
 
-def vendor_run(*held, after=(), notify=None):
+def vendor_run(*held, after=(), notify=None, backup=None):
     """The fake, the app over the vendor plan around the held steps, and that plan as listed."""
     bao = fake()
     listed = vendor_rotation(*held, after=after)
-    return bao, app_of(bao, rotations=[listed], notify=notify), listed
+    return bao, app_of(bao, rotations=[listed], notify=notify, backup=backup), listed
 
 
 def rows(app, rid):

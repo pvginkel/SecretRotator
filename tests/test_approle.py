@@ -13,6 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from fake_backup import FakeBackup
 from fake_cluster import (
     FakeCluster,
     compliant_objects,
@@ -877,6 +878,7 @@ class TestDev:
             switches,
             youtrack=lambda token: YouTrack(token, opener=FakeYouTrack()),
             telegram=lambda token, chat: Telegram(token, chat, opener=telegram),
+            backup=FakeBackup(),
             out=lambda line: None,
             holder="run on srviac, pid 7",
             now=lambda: NOW + timedelta(microseconds=next(ticks)),
