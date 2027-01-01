@@ -32,7 +32,7 @@ def test_the_packaged_switches_ship_inside_the_package_and_start_in_dry_run():
         kinds_enabled=frozenset({"random"}),
         max_rotations_per_run=10,
         card_tag="Rotator Standing Card",
-        telegram_chat_id=None,
+        telegram_chat_id=-1004320302496,
     )
 
 

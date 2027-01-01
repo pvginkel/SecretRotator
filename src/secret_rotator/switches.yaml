@@ -17,4 +17,4 @@ max_rotations_per_run: 10
 card_tag: Rotator Standing Card
 
 # The Homelab Alerts group; null: not committed yet.
-telegram_chat_id: null
+telegram_chat_id: -1004320302496
