@@ -1,11 +1,14 @@
 """The dev cluster as a step reaches it (devcluster; design R112): at the apiserver and CA the
 KubeCoder catalog's dev write kubeconfig names, with its token, by a client that trusts that CA
-alone; whether dev answers, which it does also when it refuses; and the eso.sync there, which waits
-until dev takes a write of the ExternalSecret and reports every failure before its own write as one
-that did not land."""
+alone, which MicroK8s makes without a key usage extension; whether dev answers, which it does also
+when it refuses; and the eso.sync there, which waits until dev takes a write of the ExternalSecret
+and reports every failure before its own write as one that did not land."""
 
 import datetime
+import http.server
+import ipaddress
 import ssl
+import threading
 import urllib.error
 
 import pytest
@@ -29,7 +32,7 @@ from test_k8s_sa_token import (
 from secret_rotator.cluster import Ref
 from secret_rotator.devcluster import Dev, DevSync, connect
 from secret_rotator.k8ssteps import EsoSync
-from secret_rotator.kube import KubeError
+from secret_rotator.kube import KubeError, Unanswered
 from secret_rotator.model import StepFailed
 from secret_rotator.vmsteps import DEV_VM
 
@@ -64,25 +67,103 @@ def test_dev_off_does_not_answer_and_dev_up_answers_even_when_it_refuses():
     )
 
 
+class Authority:
+    """A CA as MicroK8s makes its own, without a key usage extension: the one thing in it that
+    Python's strict check refuses."""
+
+    def __init__(self, name):
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        self.name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+        public = self.key.public_key()
+        certificate = (
+            self._certificate(self.name, public)
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(public), critical=False)
+            .sign(self.key, hashes.SHA256())
+        )
+        self.pem = certificate.public_bytes(serialization.Encoding.PEM).decode()
+
+    def _certificate(self, subject, public):
+        return (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(self.name)
+            .public_key(public)
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.datetime(2026, 1, 1))
+            .not_valid_after(datetime.datetime(2126, 1, 1))
+        )
+
+    def server(self, address, file):
+        """The TLS side of an apiserver whose certificate this CA signed for the IP address."""
+        key = ec.generate_private_key(ec.SECP256R1())
+        named = x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(address))])
+        signer = x509.AuthorityKeyIdentifier.from_issuer_public_key(self.key.public_key())
+        certificate = (
+            self._certificate(x509.Name([]), key.public_key())
+            .add_extension(named, critical=True)
+            .add_extension(signer, critical=False)
+            .sign(self.key, hashes.SHA256())
+        )
+        held = key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        file.write_bytes(held + certificate.public_bytes(serialization.Encoding.PEM))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(file)
+        return context
+
+
 def test_dev_s_client_trusts_the_ca_its_kubeconfig_names_and_no_other():
-    key = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "microk8s dev")])
-    certificate = (
-        x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(name)
-        .public_key(key.public_key())
-        .serial_number(1)
-        .not_valid_before(datetime.datetime(2026, 1, 1))
-        .not_valid_after(datetime.datetime(2036, 1, 1))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-        .sign(key, hashes.SHA256())
-    )
-    ca = certificate.public_bytes(serialization.Encoding.PEM).decode()
-    kube = connect("SECRET-dev-write", DEV_ADDR, ca)
+    kube = connect("SECRET-dev-write", DEV_ADDR, Authority("microk8s dev").pem)
     assert (kube.addr, kube.token) == (DEV_ADDR, "SECRET-dev-write")
     trusted = kube.open.keywords["context"].get_ca_certs()
     assert [c["subject"] for c in trusted] == [((("commonName", "microk8s dev"),),)]
+
+
+class Version(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'{"gitVersion": "v1.36.2"}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.mark.parametrize(
+    "address, signed, refused",
+    [
+        ("127.0.0.1", True, None),
+        ("127.0.0.1", False, "unable to get local issuer certificate"),
+        ("127.0.0.2", True, "IP address mismatch, certificate is not valid for '127.0.0.1'"),
+    ],
+    ids=["its own", "another CA's", "another address's"],
+)
+def test_a_handshake_takes_the_certificate_of_microk8s_s_ca_for_the_address_alone(
+    tmp_path, address, signed, refused
+):
+    """A real one, against a server at 127.0.0.1: no fake of dev makes any."""
+    dev = Authority("microk8s dev")
+    signer = dev if signed else Authority("another")
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Version) as server:
+        tls = signer.server(address, tmp_path / "server.pem")
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        kube = connect("SECRET-dev-write", f"https://127.0.0.1:{server.server_port}", dev.pem)
+        try:
+            if refused is None:
+                assert kube.call("GET", "/version") == (200, {"gitVersion": "v1.36.2"})
+                return
+            with pytest.raises(KubeError, match=f"CERTIFICATE_VERIFY_FAILED.*{refused}") as e:
+                kube.call("GET", "/version")
+            assert not isinstance(e.value, Unanswered)
+        finally:
+            server.shutdown()
 
 
 class Ctx:

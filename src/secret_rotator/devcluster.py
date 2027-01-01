@@ -34,8 +34,12 @@ def held(bao: OpenBao, leaf: str, key: str) -> str:
 
 
 def connect(token: str, server: str, ca: str) -> Kube:
-    """A client of the apiserver at server, whose certificate the CA (PEM) signs."""
-    return Kube(token, server, exchange.opener(ssl.create_default_context(cadata=ca)))
+    """A client of the apiserver at server, whose certificate the CA (PEM) signs. MicroK8s makes
+    its CA without a key usage extension, which Python's strict check refuses. Without that check
+    the CA and the address are verified all the same."""
+    context = ssl.create_default_context(cadata=ca)
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    return Kube(token, server, exchange.opener(context))
 
 
 class Dev:
