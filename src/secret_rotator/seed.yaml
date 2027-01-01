@@ -1001,6 +1001,14 @@ jenkins/keycloak-iotsupport-admin:
   interval: 14d
   activate: none
 
+jenkins/kubecoder-test-bot:
+  kind: manual
+  args: {"type":"telegram-bot-token"}
+  interval: 365d
+  activate: none
+  notes: "The bot of KubeCoder's install test, whose Jenkins build reads the token at each run. Its
+    @username is in AnsibleSpecs secret-rotation/catalog.md."
+
 jenkins/mydownloads-android-keystore:
   kind: manual
   interval: never

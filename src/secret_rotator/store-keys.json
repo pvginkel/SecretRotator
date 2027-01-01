@@ -424,6 +424,9 @@
     "client_id",
     "client_secret"
   ],
+  "jenkins/kubecoder-test-bot": [
+    "token"
+  ],
   "jenkins/mydownloads-android-keystore": [
     "password"
   ],

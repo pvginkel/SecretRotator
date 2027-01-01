@@ -701,6 +701,7 @@ def test_every_scheduled_manual_key_names_the_type_the_catalog_gives_it(entries)
         ("eso/prd/prometheus/prd/telegram", "bot_token"): "telegram-bot-token",
         ("eso/prd/telegram-mcp/prd/telegram", "bot-token"): "telegram-bot-token",
         (REGISTRATIONS, "kerstdiner-telegram-bot-token"): "telegram-bot-token",
+        ("jenkins/kubecoder-test-bot", "token"): "telegram-bot-token",
         ("rotator/telegram", "token"): "telegram-bot-token",
         ("eso/prd/electronics-inventory/prd/openai", "api_key"): "openai-api-key",
         ("eso/prd/intercom/prd/openai", "api_key"): "openai-api-key",
