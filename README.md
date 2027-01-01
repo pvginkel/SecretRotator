@@ -207,20 +207,22 @@ series `metrics.HELP` names.
   only once dev's external-secrets has restarted and synced an ExternalSecret with the new one.
   `terraform` commits its keeper file to GitHub through `Commit`, the base of the core's
   `github.commit` step, under its own token `rotator/terraform/credentials`, and reaches Argo CD
-  through the core's `argocd.sync` step. `ssh_key`'s own step `ssh_key.reach` runs `true` as
-  `ansible` on each always-up host, and one that does not answer skips the nightly plan. It runs
-  Ansible's `playbooks/rotate-ansible-key.yml` through `ansible.run` and commits the public half to
-  the Ansible repo's `ansible/roles/bootstrap/files/ansible.pub` through `github.commit`, under its
-  own token `rotator/ssh-key/credentials`. The undo of its first run, which takes the new key off
-  again, skips a host that does not answer until the leaf may have been written (`Step.undo_skips`);
-  every other run and undo fails there. `operator_password` sets one password, which the operator
-  types, on every host of their Linux account: through the guest agent on the VMs that may be off,
-  over SSH on the others. Before it asks for it, it checks that the leaf `rotator/operator-password`
-  holds a password and that every host lets the rotator in. The operator enters that first password
-  in OpenBao by hand, and a rollback sets back what the leaf held. `kinds/manual/types/<type>.md`
-  holds one document per credential type: the standard instructions a `manual` key's `type` arg
-  picks, under a front matter of the credential's name, the shape a pasted value has (and whether it
-  is entered as lines) and whether it expires.
+  through the core's `argocd.sync` step. For a stage whose Application follows `prd`, its own
+  `promoted.py` makes the commit on `prd`'s tip, brings it into `main` and then moves `prd` to it,
+  so no promotion is needed and nothing else of `main` goes along. `ssh_key`'s own step
+  `ssh_key.reach` runs `true` as `ansible` on each always-up host, and one that does not answer
+  skips the nightly plan. It runs Ansible's `playbooks/rotate-ansible-key.yml` through `ansible.run`
+  and commits the public half to the Ansible repo's `ansible/roles/bootstrap/files/ansible.pub`
+  through `github.commit`, under its own token `rotator/ssh-key/credentials`. The undo of its first
+  run, which takes the new key off again, skips a host that does not answer until the leaf may have
+  been written (`Step.undo_skips`); every other run and undo fails there. `operator_password` sets
+  one password, which the operator types, on every host of their Linux account: through the guest
+  agent on the VMs that may be off, over SSH on the others. Before it asks for it, it checks that
+  the leaf `rotator/operator-password` holds a password and that every host lets the rotator in. The
+  operator enters that first password in OpenBao by hand, and a rollback sets back what the leaf
+  held. `kinds/manual/types/<type>.md` holds one document per credential type: the standard
+  instructions a `manual` key's `type` arg picks, under a front matter of the credential's name, the
+  shape a pasted value has (and whether it is entered as lines) and whether it expires.
 - `src/secret_rotator/seed.yaml` holds the annotations `annotate` writes, transcribed from the
   catalog, in a compact form: per leaf, a default and per-key fields under `keys:`, which `annotate`
   expands into one entry per data key. `store-keys.json` lists the store's leaves and key names,
