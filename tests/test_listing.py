@@ -161,7 +161,7 @@ class TestTheTexts:
             "k8s.rollout": 60,
             "argocd.sync": 60,
             "ansible.run": 120,
-            "vm.start": 180,
+            "vm.start": 240,
             "jenkins.job": 300,
             "kv.write": 0,
             "kv.stamp": 0,

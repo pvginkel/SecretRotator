@@ -107,13 +107,26 @@ def wait(
     what: str,
     *,
     failed: Callable[[str], StepFailed] = StepFailed,
+    steady: int = 0,
 ) -> None:
-    """Polls why_not() until it answers None, each answer a progress detail; failed, a StepFailed
-    by default, once the bound (seconds) has passed: `<what> within <n> min: <its last answer>`."""
+    """Polls why_not() until it answers None, each answer a progress detail; with steady, until it
+    has answered nothing but None for that many seconds, counted anew after each other answer.
+    failed, a StepFailed by default, once the bound (seconds) has passed: `<what> within <n> min:
+    <why_not's last answer that was not None>`."""
     deadline = pace.clock() + bound
-    while (why := why_not()) is not None:
-        if pace.clock() >= deadline:
-            raise failed(f"{what} within {bound // 60} min: {why}")
+    since = last = None
+    while True:
+        why = why_not()
+        now = pace.clock()
+        if why is not None:
+            since, last = None, why
+        else:
+            since = now if since is None else since
+            if now - since >= steady:
+                return
+            why = f"it answers, waiting until it has for {steady} s without a break"
+        if now >= deadline:
+            raise failed(f"{what} within {bound // 60} min: {last or why}")
         ctx.progress(why)
         pace.sleep(poll)
 

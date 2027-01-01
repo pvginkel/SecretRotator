@@ -67,8 +67,10 @@ or not exist. A plan with a step on such VMs (`Step.vms`) starts with a `vm.star
 finds the VM through a PVE node (SSH as `ansible`, `sudo -n pvesh`), asks the VM's own node whether
 it runs and starts it if it is stopped (`sudo -n qm`), hands the steps on it where it runs,
 `<node>/<vmid>`, and waits up to 15 min until its guest agent and what the plan acts on in it
-answer. The cluster's list has a VM's status up to ten seconds late, so a start and a shutdown go by
-the node's own answer (`Pve.live`). A VM the PVE cluster does not list is absent: there is nothing
+answer. Where the plan started the VM, they must have answered for 60 seconds without a break: after
+a boot MicroK8s restarts dev's apiserver once more when it has answered already. The cluster's list
+has a VM's status up to ten seconds late, so a start and a shutdown go by the node's own answer
+(`Pve.live`). A VM the PVE cluster does not list is absent: there is nothing
 to start, and where it runs is handed on as `absent`. A list that holds VMs without their names, as
 those of an offline node, shows no VM absent, and the step fails. Once the plan is done, rolled back
 or stopped failed, the executor shuts the VM down again if the plan started it, and leaves running

@@ -47,6 +47,10 @@ RESOURCES = (
 SHUTDOWN_TIMEOUT = 300  # seconds
 PVE_BOUND = SHUTDOWN_TIMEOUT + 60  # seconds: an ssh call to a node, a qm shutdown included
 BOOT_BOUND, BOOT_POLL = 900, 10  # seconds: a boot of microk8s and microceph
+# Seconds a VM the plan started has answered without a break before a step uses it: MicroK8s renews
+# its certificates twice after a boot and restarts the apiserver each time. The second restart comes
+# once the apiserver has answered already, and takes it away for up to 36 s.
+STEADY = 60
 RUNNING, STOPPED = "running", "stopped"
 QM_BOUND = 60  # seconds qm waits for a command in a VM
 GUEST_BOUND = 50  # seconds timeout(1) lets the command run in the VM, within QM_BOUND
@@ -257,15 +261,17 @@ class Pve:
 class VmStart(Step):
     """Has the VM up for the plan's steps on it, where it runs staged for them (location_name), and
     waits until its guest agent and what each of those steps acts on answer (Step.unanswered),
-    within BOOT_BOUND: past it, NoAnswer. A VM that runs is left as it is, one an earlier plan left
-    up the rotator's to shut down after this one; one that does not run is started, the start staged
-    first (started_name), so whichever run of the plan ends it shuts the VM down again (executor);
-    one the cluster does not list is nothing to do. A node that does not say whether the VM runs, or
-    that refuses the start, fails it. It mutates nothing a rollback undoes: the shutdown is the
-    executor's, whatever the plan's outcome."""
+    within BOOT_BOUND: past it, NoAnswer. Where the plan started the VM, in this run or abort or an
+    earlier one, it waits until they have answered for STEADY without a break, counted anew after
+    each failure. A VM that runs is left as it is, one an earlier plan left up the rotator's to shut
+    down after this one; one that does not run is started, the start staged first (started_name), so
+    whichever run of the plan ends it shuts the VM down again (executor); one the cluster does not
+    list is nothing to do. A node that does not say whether the VM runs, or that refuses the start,
+    fails it. It mutates nothing a rollback undoes: the shutdown is the executor's, whatever the
+    plan's outcome."""
 
     type = "vm.start"
-    estimate = 180  # a boot of microk8s and microceph
+    estimate = 180 + STEADY  # a boot of microk8s and microceph
     logs_in = True
 
     def __init__(self, pve: Pve, guest: str, steps: Sequence[Step]):
@@ -278,7 +284,8 @@ class VmStart(Step):
         return self.up(ctx)
 
     def up(self, ctx: Context) -> str:
-        """What it found and did, once the VM's guest agent and every step on the VM answer."""
+        """What it found and did, once the VM's guest agent and every step on the VM answer, for
+        STEADY without a break where the plan started it."""
         found = self.pve.find(self.guest)
         if found is None:
             ctx.stage(location_name(self.guest), ABSENT)
@@ -307,6 +314,7 @@ class VmStart(Step):
             lambda: self.pve.agent(found) or self.unanswered_on(ctx.bao),
             f"{self.guest} did not answer",
             failed=NoAnswer,
+            steady=STEADY if ctx.staged(started_name(self.guest)) is not None else 0,
         )
         return done
 

@@ -1,21 +1,21 @@
 """The VM that may be off (vmsteps, slice 061 ruling D3, Ansible slice 060 ruling D2): a plan with
 a step on such VMs starts with a vm.start of each, which finds the VM's node through the PVE
 cluster, stages where it runs for the steps on it, starts it there if the node says it is stopped,
-its start staged first, and waits until its guest agent and every step on it answer; a VM the
-cluster does not list is absent, nothing to start; whether a VM runs and since when is asked of its
-node, never taken from the cluster's list, which lags; the executor
-has each VM up for each step or undo on it, in a run, a resume, a Retry or a rollback, and shuts it
-down when the run or abort ends, whatever its outcome, if and only if the plan started it, also when
-an earlier process did; an unattended run keeps it up for the rollback that follows a failure; a VM
-that does not answer skips an unattended run and fails an attended one; PVE refusing the start, or a
-node that does not say whether the VM runs, fails the plan before anything changes; a shutdown fails
-nothing; a dry run starts nothing. A VM that could not be shut down has a record in the run state,
-whatever the outcome, by which the next plan with a step on it shuts it down, unless it is down or
-somebody else has started it again; a VM PVE lists without its name, as one on an offline node, is
-not absent; an undo that skips what does not answer runs without a VM that does not come up, staged
-as absent. The PVE nodes are those the Ansible inventory names at each lookup: a plan with a step on
-such a VM is refused when it names none, and a lookup that finds that later fails as with no node
-answering."""
+its start staged first, and waits until its guest agent and every step on it answer, for STEADY
+without a break where the plan started it, in a run and a rollback alike; a VM the cluster does not
+list is absent, nothing to start; whether a VM runs and since when is asked of its node, never taken
+from the cluster's list, which lags; the executor has each VM up for each step or undo on it, in a
+run, a resume, a Retry or a rollback, and shuts it down when the run or abort ends, whatever its
+outcome, if and only if the plan started it, also when an earlier process did; an unattended run
+keeps it up for the rollback that follows a failure; a VM that does not answer skips an unattended
+run and fails an attended one; PVE refusing the start, or a node that does not say whether the VM
+runs, fails the plan before anything changes; a shutdown fails nothing; a dry run starts nothing. A
+VM that could not be shut down has a record in the run state, whatever the outcome, by which the
+next plan with a step on it shuts it down, unless it is down or somebody else has started it again;
+a VM PVE lists without its name, as one on an offline node, is not absent; an undo that skips what
+does not answer runs without a VM that does not come up, staged as absent. The PVE nodes are those
+the Ansible inventory names at each lookup: a plan with a step on such a VM is refused when it names
+none, and a lookup that finds that later fails as with no node answering."""
 
 import dataclasses
 import datetime
@@ -57,6 +57,7 @@ from secret_rotator.vmsteps import (
     DEV_VM,
     PVE_BOUND,
     RESOURCES,
+    STEADY,
     Guest,
     Pve,
     Unreached,
@@ -69,6 +70,7 @@ STAGING = staging_leaf("random", LEAF)
 STATUS = ("sudo", "-n", "qm", "status", "919", "--verbose")
 SHUTDOWN = ("--timeout", "300", "--forceStop", "1")
 BOOT = 120  # seconds the fake VM takes to answer once started
+SLOW = 15  # seconds a Slow step takes, in a run and in an undo
 START = f"vm.start:{DEV_VM}"
 RECORD = started_name(DEV_VM)
 NO_ANSWER = f"{DEV_VM} did not answer within 15 min: the system does not answer"
@@ -127,6 +129,20 @@ class OnVm(Tool):
         return super().undo(ctx)
 
 
+class Slow(OnVm):
+    """An OnVm step whose run and undo each take SLOW seconds."""
+
+    def run(self, ctx):
+        detail = super().run(ctx)
+        self.world.clock.sleep(SLOW)
+        return detail
+
+    def undo(self, ctx):
+        detail = super().undo(ctx)
+        self.world.clock.sleep(SLOW)
+        return detail
+
+
 class Where(Tool):
     """A Tool step on the VMs that records, at each run and undo, where each runs as staged then
     and the status of every VM of the fake PVE cluster."""
@@ -153,15 +169,18 @@ class Where(Tool):
 class World:
     """The compliant store on the fake OpenBao and srvk8sdev on a node of the fake PVE cluster,
     stopped unless running; what runs in it answers BOOT seconds after a start, unless boots is
-    False, and stops answering at a shutdown; its guest agent answers agent_lag seconds after a
-    start, never when None. The cluster's list lags. Its starts see the staging leaf's record."""
+    False, and stops answering at a shutdown; after a start it goes away again for each of
+    restarts, (seconds after the first answer, seconds it is away); its guest agent answers
+    agent_lag seconds after a start, never when None. The cluster's list lags. Its starts see the
+    staging leaf's record."""
 
-    def __init__(self, *, running=False, node="pve", boots=True, agent_lag=0):
+    def __init__(self, *, running=False, node="pve", boots=True, agent_lag=0, restarts=()):
         self.clock = Clock()
         self.bao = fake()
         self.answering = running
         self.boots = boots
         self.agent_lag = agent_lag
+        self.restarts = restarts
         self.records = []  # the staging leaf's record of the start, as each start found it
         self.vm = FakeVm(
             DEV_VM,
@@ -169,7 +188,7 @@ class World:
             node,
             "running" if running else "stopped",
             started=self.started,
-            stopped=self.stopped,
+            stopped=self.halted,
             agent=no_command if agent_lag == 0 else None,
         )
         self.now = NOW  # the date the rotator and the VMs' uptimes go by
@@ -181,12 +200,23 @@ class World:
         staged = self.bao.leaves.get(STAGING, {}).get("data", {})
         self.records.append(staged.get(RECORD))
         if self.boots:
-            self.clock.later(BOOT, lambda: setattr(self, "answering", True))
+            self.clock.later(BOOT, self.answers)
+            for after, away in self.restarts:
+                self.clock.later(BOOT + after, self.away)
+                self.clock.later(BOOT + after + away, self.answers)
         if self.agent_lag:
             self.clock.later(self.agent_lag, lambda: setattr(self.vm, "agent", no_command))
 
-    def stopped(self):
+    def answers(self):
+        self.answering = True
+
+    def away(self):
         self.answering = False
+
+    def halted(self):
+        """Shut down: what its boot still had to come does not."""
+        self.away()
+        self.clock.events.clear()
 
     def on(self, id, **kwargs):
         return OnVm(id, self.journal, self, **kwargs)
@@ -657,6 +687,101 @@ def test_no_test_reaches_the_real_ssh(tmp_path):
     known_hosts.write_text("@cert-authority * ssh-ed25519 AAAA\n")
     with pytest.raises(AssertionError, match="^a test ran the real ssh: ssh -F none "):
         Pve(Ssh(known_hosts)).find(DEV_VM)
+
+
+class TestTheSecondRestart:
+    """MicroK8s's apiserver answers after a boot, goes away once more and comes back: a VM the plan
+    started is up once it has answered for STEADY without a break."""
+
+    # It goes away in the slow step's run or undo, after the first answer.
+    RESTART = (SLOW - 1, 20)
+    STEADILY = f"it answers, waiting until it has for {STEADY} s without a break"
+
+    def slow(self, world):
+        return Slow("slow", world.journal, world)
+
+    def starts(self, world):
+        return [e.detail for e in world.recorder.events if isinstance(e, Progress)]
+
+    @pytest.mark.parametrize("unattended", [False, True])
+    def test_a_run_outlasts_it(self, unattended):
+        world = World(restarts=[self.RESTART])
+        executor = world.executor(world.plan(self.slow(world), world.on("a")))
+        assert executor.run(unattended=unattended) is Outcome.DONE
+        assert world.journal == [("run", "slow"), ("run", "a")]
+        assert self.STEADILY in self.starts(world)
+
+    def test_a_rollback_that_starts_the_vm_again_outlasts_it(self):
+        world = World(restarts=[self.RESTART])
+        plan = world.plan(world.on("a"), self.slow(world), Tool("b", world.journal, fail=1))
+        executor = world.executor(plan)
+        assert executor.run() is Outcome.FAILED and world.vm.status == "stopped"
+        assert executor.abort() is Outcome.ROLLED_BACK
+        assert world.journal[-3:] == [("undo", "b"), ("undo", "slow"), ("undo", "a")]
+        assert world.commands() == [("pve", "start"), ("pve", "shutdown")] * 2
+
+    def test_a_rollback_on_the_vm_the_run_kept_up_outlasts_one_too(self):
+        world = World()
+        plan = world.plan(world.on("a"), self.slow(world), Tool("b", world.journal, fail=1))
+        executor = world.executor(plan)
+        assert executor.run(unattended=True) is Outcome.FAILED and world.vm.status == "running"
+        after, away = self.RESTART
+        world.clock.later(after, world.away)
+        world.clock.later(after + away, world.answers)
+        assert executor.abort() is Outcome.ROLLED_BACK
+        assert world.commands() == [("pve", "start"), ("pve", "shutdown")]
+
+    def test_a_resume_of_a_start_cut_off_while_it_waited_outlasts_it(self):
+        world = World(running=True)
+        after, away = self.RESTART
+        world.clock.later(after, world.away)
+        world.clock.later(after + away, world.answers)
+        put_flight(world.bao, "random", LEAF, ["token"], START, **{RECORD: "pve"})
+        plan = world.plan(self.slow(world), world.on("a"))
+        assert world.executor(plan).run() is Outcome.DONE
+        assert world.journal == [("run", "slow"), ("run", "a")]
+
+    def test_the_time_counts_anew_after_each_failure(self):
+        # Polled every 10 s: it answers at BOOT, is away at 40, and again at 90.
+        world = World(restarts=[(35, 10), (85, 10)])
+        assert world.executor(world.plan(world.on("a"))).run() is Outcome.DONE
+        assert world.clock.now == BOOT + 100 + STEADY
+        told = self.starts(world)
+        away = "the system does not answer"
+        assert told[told.index(self.STEADILY) :] == [
+            *[self.STEADILY] * 4,
+            away,
+            *[self.STEADILY] * 4,
+            away,
+            *[self.STEADILY] * 6,
+        ]
+
+    @pytest.mark.parametrize("running", [False, True])
+    def test_a_vm_somebody_else_has_running_gets_no_extra_wait(self, running):
+        """It is waited for until the first answer, in a run and in the rollback after it."""
+        world = World(running=True)
+        world.answering = running
+        if not running:
+            world.clock.later(40, world.answers)
+        executor = world.executor(world.plan(world.on("a"), Tool("b", world.journal, fail=1)))
+        assert executor.run() is Outcome.FAILED
+        assert world.clock.now == (0 if running else 40)
+        assert executor.abort() is Outcome.ROLLED_BACK
+        assert world.clock.now == (0 if running else 40)
+        assert self.STEADILY not in self.starts(world) and world.commands() == []
+
+    def test_the_bound_holds_for_the_whole_wait_and_names_the_last_failure(self):
+        world = World(boots=False)
+        world.clock.later(900 - STEADY, world.answers)
+        assert world.executor(world.plan(world.on("a"))).run() is Outcome.DONE
+        assert world.journal == [("run", "a")]
+        world = World(boots=False)
+        world.clock.later(900 - STEADY + 10, world.answers)
+        executor = world.executor(world.plan(world.on("a")))
+        assert executor.run(unattended=True) is Outcome.SKIPPED
+        assert executor.skip.reason == NO_ANSWER
+        assert self.starts(world)[-1] == self.STEADILY
+        assert world.clock.now == 900 and world.journal == []
 
 
 class TestTheGuestAgent:

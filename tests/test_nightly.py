@@ -49,7 +49,7 @@ from secret_rotator.openbao import OpenBao
 from secret_rotator.state import LeftUp
 from secret_rotator.switches import Switches
 from secret_rotator.telegram import Telegram
-from secret_rotator.vmsteps import DEV_VM, Pve
+from secret_rotator.vmsteps import DEV_VM, STEADY, Pve
 from secret_rotator.youtrack import YouTrack
 
 TODAY = NOW.date()
@@ -541,7 +541,7 @@ class TestTwoPlansOnAVmThatIsOff:
         assert night() == 0
         assert step.journal == [("run", "on-vm")] * 2
         assert cluster.commands() == [("pve", "start"), ("pve", "shutdown")] * 2
-        assert clock.now == 2 * self.BOOT and vm.status == "stopped"
+        assert clock.now == 2 * (self.BOOT + STEADY) and vm.status == "stopped"
         assert night.lines.count(f"    {DEV_VM} shut down on pve") == 2
         today = TODAY.isoformat()
         assert state_of(night.bao, LEAF).stamps == {"token": today}
@@ -570,7 +570,8 @@ class TestAVmLeftUp:
         self.now = NOW
         self.vm = FakeVm(DEV_VM, 919, "pve", status)
         self.cluster = FakePve([self.vm], refused=set(refused), now=lambda: self.now)
-        night.pve = Pve(self.cluster, sleep=lambda seconds: None)
+        clock = Clock()
+        night.pve = Pve(self.cluster, sleep=clock.sleep, clock=clock.clock)
         return night
 
     def night_of(self, night, days=1, **switches):
