@@ -2,8 +2,9 @@
 `python fake_ssh.py <dir> <ssh argv…>`: it appends how it was called to calls.jsonl in <dir>, then
 plays the scenario scenarios.json in <dir> names for the host, `ok` by default: true exits 0, and
 chpasswd records each user's password per host in passwords.json. `echo` and `drop` play ok for
-true. The remote command is what the login shell on the host makes of it: ssh joins its words
-with spaces into one string, which that shell splits again."""
+true. `back` is a host without a route to it for its first two calls, `ok` from then on. The remote
+command is what the login shell on the host makes of it: ssh joins its words with spaces into one
+string, which that shell splits again."""
 
 import json
 import shlex
@@ -53,6 +54,9 @@ def main():
         f.write(json.dumps(call) + "\n")
     scenarios = where / "scenarios.json"
     scenario = json.loads(scenarios.read_text()).get(host, "ok") if scenarios.exists() else "ok"
+    if scenario == "back":
+        asked = [json.loads(line)["host"] for line in (where / "calls.jsonl").open()]
+        scenario = "unreachable" if asked.count(host) <= 2 else "ok"
     if remote == ["sudo", "-n", "true"] and scenario in ("echo", "drop"):
         scenario = "ok"
     if scenario in ("ok", "drop") and remote == ["sudo", "-n", "chpasswd"]:
@@ -67,6 +71,9 @@ def main():
         sys.exit(255)
     elif scenario == "unreachable":
         print(f"ssh: connect to host {host} port 22: No route to host", file=sys.stderr)
+        sys.exit(255)
+    elif scenario == "silent":
+        print(f"ssh: connect to host {host} port 22: Connection timed out", file=sys.stderr)
         sys.exit(255)
     elif scenario == "unresolved":
         print(f"ssh: Could not resolve hostname {host}: Name or service not known", file=sys.stderr)

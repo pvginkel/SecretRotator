@@ -3,9 +3,11 @@ request that failed may have done (design §4.5). A client builds its requests a
 kind of RequestFailed. A failure names its request in the client's words, and holds neither the text
 of a header nor the URL: either may hold a credential."""
 
+import errno
 import functools
 import http.client
 import json
+import socket
 import ssl
 import urllib.error
 import urllib.request
@@ -14,11 +16,21 @@ from dataclasses import dataclass, field
 from email.message import Message
 
 TIMEOUT = 30  # seconds
+# A connection reset or closed in the handshake, the request or the answer.
+CUT_OFF = (ConnectionError, http.client.IncompleteRead, ssl.SSLEOFError)
 
 
 class RequestFailed(Exception):
     """A request that failed, in one sentence. status: its answer's, None when it got none. sent:
-    False when it could not be built, so it never left."""
+    False when it could not be built, so it never left.
+
+    unconnected: the system took no connection for it, so it never left either. cut_off: its
+    connection broke off, and what became of it is not known. Both say that the system is gone for a
+    moment, where a request that waited its time out for an answer is neither. They are for a client
+    that tries again (OpenBao.call); refused, on which the steps rest, counts neither."""
+
+    unconnected = False
+    cut_off = False
 
     def __init__(self, message: str, status: int | None = None, *, sent: bool = True):
         super().__init__(message)
@@ -119,9 +131,22 @@ def send(
     except urllib.error.HTTPError as e:
         return Answer(what, error, e.code, _body(e), e)
     except urllib.error.URLError as e:
-        raise error.unreached(f"{what}: transport error: {e.reason}", e.reason) from None
+        failure = error.unreached(f"{what}: transport error: {e.reason}", e.reason)
+        failure.unconnected = _unconnected(e.reason)
+        failure.cut_off = not failure.unconnected and isinstance(e.reason, CUT_OFF)
+        raise failure from None
     except (OSError, http.client.HTTPException) as e:
-        raise error.lost(what, e) from None
+        failure = error.lost(what, e)
+        failure.cut_off = isinstance(e, CUT_OFF)
+        raise failure from None
+
+
+def _unconnected(reason: object) -> bool:
+    """Whether urllib's reason is that of a connection that was never made: refused, no way to the
+    host, or no address for its name."""
+    return isinstance(reason, ConnectionRefusedError | socket.gaierror) or (
+        isinstance(reason, OSError) and reason.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH)
+    )
 
 
 def _built(

@@ -183,6 +183,15 @@ series `metrics.HELP` names.
   landed, one answered with a 2xx that is not JSON included, and a rollback undoes it. No failure's
   text holds a header or a URL, since either may hold a credential. Home Assistant's websocket is
   not HTTP through it and keeps a rule of its own.
+- `src/secret_rotator/patience.py` is how long the rotator keeps trying a system that is gone for a
+  moment: OpenBao (`OpenBao.call`) and a host's sshd (`Ssh`), for 15 seconds from the first failure,
+  a second between two tries, and no other system. What got no connection is sent again, and so is a
+  read, a login or a lookup that was cut off or answered with a 5xx. A write is sent again only when
+  OpenBao says that it did not take it up. The lock's own writes find out whether they landed
+  (`Lock._write`). An SSH command that may have begun is not run again, and a step that polls a host
+  itself has each login made once (`Ssh.once`). Once the 15 seconds are over, each request is tried
+  once until one is answered, so a plan does not wait again at every request. What was tried again is
+  one line of the run, `tried again: …`, which the UI does not show.
 - `src/secret_rotator/ui/` is `secret-rotator ui`, a Textual app over the executor: the app
   (`app.py`) and its stylesheet (`app.tcss`), the widgets, the wizard's screens collated from a
   plan's steps (`collate`), and `run.py`, which runs a plan's executor on a thread of its own.

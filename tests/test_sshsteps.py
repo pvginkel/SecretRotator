@@ -15,6 +15,7 @@ import pytest
 
 from secret_rotator.model import StepFailed, value_name
 from secret_rotator.openbao import Version
+from secret_rotator.patience import BOUND
 from secret_rotator.plan import StepFactory, Target
 from secret_rotator.sshsteps import (
     CHPASSWD,
@@ -176,6 +177,48 @@ class TestTheUndo:
         assert calls(tmp_path) == []
 
 
+class TestAHostThatIsGoneForAMoment:
+    def test_a_login_that_reached_no_sshd_is_made_again_and_said(self, tmp_path, gone):
+        scenario(tmp_path, pve1="back")
+        assert step(tmp_path).run(Ctx()) == "root's password set on pve1"
+        assert [tuple(c["remote"]) for c in calls(tmp_path)] == [REACH] * 3 + [CHPASSWD]
+        assert gone.said == [
+            "tried again: ssh: connect to host pve1 port 22: No route to host: answered after "
+            "2.0 s, at try 3"
+        ]
+
+    def test_so_is_one_that_reads_a_secret(self, tmp_path, gone):
+        scenario(tmp_path, pve1="back")
+        ran, said = ssh(tmp_path).read("pve1", REACH)
+        assert (ran.code, said, len(calls(tmp_path)), len(gone.said)) == (0, "", 3, 1)
+
+    @pytest.mark.parametrize("played", ["unreachable", "unresolved", "kex"])
+    def test_a_host_that_stays_down_fails_within_the_bound_as_ssh_says_it(
+        self, tmp_path, gone, played
+    ):
+        scenario(tmp_path, pve1=played, pve2=played)
+        began, logins = gone.now, ssh(tmp_path)
+        ran = logins.run("pve1", REACH, "")
+        assert ran.code == 255 and gone.now - began == BOUND
+        assert ran.output.startswith(("ssh: ", "kex_exchange_identification: "))
+        # The next host is not waited for as long again.
+        assert logins.run("pve2", REACH, "").code == 255 and gone.now - began == BOUND
+
+    @pytest.mark.parametrize("played", ["silent", "drop", "hostkey", "sudo", "banner"])
+    def test_any_other_end_is_the_command_s_only_one(self, tmp_path, gone, played):
+        scenario(tmp_path, pve1=played)
+        assert ssh(tmp_path).run("pve1", CHPASSWD, f"root:{NEW}\n").code != 0
+        assert len(calls(tmp_path)) == 1 and gone.said == []
+
+    def test_a_step_that_polls_a_host_itself_makes_each_login_once(self, tmp_path, gone):
+        scenario(tmp_path, pve1="back")
+        logins = ssh(tmp_path)
+        with logins.once():
+            assert logins.run("pve1", REACH, "").code == 255
+        assert len(calls(tmp_path)) == 1 and gone.said == []
+        assert logins.run("pve1", REACH, "").code == 0 and len(calls(tmp_path)) == 3
+
+
 class TestTheFailures:
     @pytest.mark.parametrize(
         ("played", "error"),
@@ -198,7 +241,7 @@ class TestTheFailures:
         assert e.value.error == error
         assert e.value.technical.splitlines()[-1] == error.split(": ", 1)[1]
         assert not e.value.landed
-        assert [c["remote"] for c in calls(tmp_path)] == [list(REACH)]
+        assert {tuple(c["remote"]) for c in calls(tmp_path)} == {REACH}
 
     def test_a_connection_lost_after_chpasswd_ran_counts_as_landed(self, tmp_path):
         scenario(tmp_path, pve1="drop")
@@ -208,7 +251,7 @@ class TestTheFailures:
             "ssh to pve1 as ansible failed: Connection to pve1 closed by remote host."
         )
         assert e.value.landed
-        assert passwords(tmp_path) == {"pve1": {"root": NEW}}
+        assert passwords(tmp_path) == {"pve1": {"root": NEW}} and len(sets(tmp_path)) == 1
 
     def test_what_chpasswd_says_is_kept_with_the_password_redacted(self, tmp_path):
         scenario(tmp_path, pve1="echo")

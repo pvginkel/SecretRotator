@@ -306,16 +306,17 @@ class VmStart(Step):
             ctx.stage(started_name(self.guest), found.node)
             self.pve.start(found)
             done = f"{self.guest} started on {found.node}: it is shut down again after the plan"
-        wait(
-            self.pve,
-            ctx,
-            BOOT_BOUND,
-            BOOT_POLL,
-            lambda: self.pve.agent(found) or self.unanswered_on(ctx.bao),
-            f"{self.guest} did not answer",
-            failed=NoAnswer,
-            steady=STEADY if ctx.staged(started_name(self.guest)) is not None else 0,
-        )
+        with self.pve.ssh.once():
+            wait(
+                self.pve,
+                ctx,
+                BOOT_BOUND,
+                BOOT_POLL,
+                lambda: self.pve.agent(found) or self.unanswered_on(ctx.bao),
+                f"{self.guest} did not answer",
+                failed=NoAnswer,
+                steady=STEADY if ctx.staged(started_name(self.guest)) is not None else 0,
+            )
         return done
 
     def leave_out(self, ctx: Context) -> None:

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from secret_rotator import exchange
 from secret_rotator.contract import MOUNT, is_working_leaf
+from secret_rotator.patience import Patience
 
 # The listener port through the leader-tracking VIP (design §8). The 443 front door passes clients
 # on as 127.0.0.1, which the rotator AppRole's secret_id_bound_cidrs refuses.
@@ -16,6 +17,9 @@ ADDR = "https://secrets.home:8200"
 # A client logged in by AppRole logs in again this many seconds before its token's lease ends: the
 # rotator's token lives 1 h from login and cannot renew itself (its policy has no token paths).
 RELOGIN_MARGIN = 300
+# What a node of OpenBao 2.5.4 answers, with a 5xx, to a request it did not take up: one without the
+# lead while no node is known to have it, and a sealed one.
+NOT_TAKEN_UP = ("local node not active but active cluster node not found", "Vault is sealed")
 
 
 class OpenBaoError(exchange.RequestFailed):
@@ -59,6 +63,7 @@ class OpenBao:
         self._credentials: tuple[str, str] | None = None
         self.expires: float | None = None  # when the token's lease ends, by clock
         self._relogging = False
+        self.patience = Patience()
 
     def call(
         self,
@@ -67,8 +72,15 @@ class OpenBao:
         body: dict | None = None,
         query: dict[str, str] | None = None,
         content_type: str = "application/json",
+        *,
+        repeatable: bool | None = None,
     ) -> tuple[int, dict | None]:
-        """The status and the JSON answer; a 404 is returned, any other status but a 2xx raised."""
+        """The status and the JSON answer; a 404 is returned, any other status but a 2xx raised.
+
+        A request OpenBao did not take up is tried again while it is gone (Patience): one that got
+        no connection, and one a node answered so (NOT_TAKEN_UP). One that may have taken effect,
+        cut off or answered with another 5xx, is only where it is repeatable: sent twice, it does
+        no more than once. By default a GET and a LIST are, and no other request is."""
         self._fresh()
         url = f"{self.addr}/v1/{urllib.parse.quote(path)}"
         if query:
@@ -77,9 +89,25 @@ class OpenBao:
         if self.token is not None:
             headers["X-Vault-Token"] = self.token
         data = None if body is None else json.dumps(body).encode()
-        answer = exchange.send(
-            self.open, OpenBaoError, f"{method} {path}", method, url, data, headers
-        )
+        if repeatable is None:
+            repeatable = method in ("GET", "LIST")
+        while True:
+            try:
+                answered = self._sent(f"{method} {path}", method, url, data, headers)
+            except OpenBaoError as e:
+                if e.status is not None and e.refused:
+                    self.patience.answered()
+                if not _again(e, repeatable) or not self.patience.again(e):
+                    raise
+            else:
+                self.patience.answered()
+                return answered
+
+    def _sent(
+        self, what: str, method: str, url: str, data: bytes | None, headers: dict[str, str]
+    ) -> tuple[int, dict | None]:
+        """One try of the call."""
+        answer = exchange.send(self.open, OpenBaoError, what, method, url, data, headers)
         doc = answer.json() if answer.body else None
         if not answer.ok and answer.status != 404:
             errors = answer.said().get("errors", [])
@@ -115,8 +143,12 @@ class OpenBao:
             self._credentials = self._stored_credentials()
 
     def login_approle(self, role_id: str, secret_id: str) -> None:
+        """A login whose answer was lost leaves a token nobody holds, which ends with its lease."""
         _, doc = self.call(
-            "POST", "auth/approle/login", {"role_id": role_id, "secret_id": secret_id}
+            "POST",
+            "auth/approle/login",
+            {"role_id": role_id, "secret_id": secret_id},
+            repeatable=True,
         )
         self.token = doc["auth"]["client_token"]
         self._credentials = role_id, secret_id
@@ -223,3 +255,10 @@ class OpenBao:
     def destroy(self, leaf: str) -> None:
         """Deletes the leaf with every version and its metadata."""
         self.call("DELETE", f"{MOUNT}/metadata/{leaf}")
+
+
+def _again(e: OpenBaoError, repeatable: bool) -> bool:
+    """Whether the request that failed so may be sent again."""
+    if e.status is None:
+        return e.unconnected or (repeatable and e.cut_off)
+    return e.status >= 300 and not e.refused and (repeatable or str(e).endswith(NOT_TAKEN_UP))

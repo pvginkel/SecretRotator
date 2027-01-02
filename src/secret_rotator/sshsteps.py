@@ -11,7 +11,8 @@ import base64
 import hashlib
 import shlex
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 from cryptography.exceptions import UnsupportedAlgorithm
@@ -21,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from secret_rotator.ansiblekey import IDENTITY, AnsibleKey, read, replace
 from secret_rotator.ansiblesteps import ANSIBLE_DIR, Ran, redact
 from secret_rotator.model import Context, Step, StepFailed, not_landed, value_name
+from secret_rotator.patience import Patience
 
 # Ansible's connection settings (Ansible ansible/ansible.cfg ssh_args, group_vars/all
 # ansible_user): the known_hosts file whose one @cert-authority line is the homelab SSH host CA.
@@ -37,7 +39,11 @@ RUN_BOUND = 60  # seconds
 
 class Ssh:
     """Runs a command on a host over SSH as ansible, with no config file but its options: no
-    prompt, the Ansible key only, and a host key the homelab SSH host CA signed."""
+    prompt, the Ansible key only, and a host key the homelab SSH host CA signed.
+
+    A login that reached no sshd ran nothing, so it is made again while the host is gone
+    (Patience), unless it waited its time out. ssh's ConnectionAttempts is not for this: each of its
+    attempts may take the whole ConnectTimeout, and it says nothing of them."""
 
     def __init__(
         self,
@@ -49,6 +55,16 @@ class Ssh:
         self.known_hosts = known_hosts
         self.command = command
         self.bound = bound
+        self.patience: Patience | None = Patience()
+
+    @contextmanager
+    def once(self) -> Iterator[None]:
+        """Within it every login is made once: for a step that polls the host itself."""
+        patience, self.patience = self.patience, None
+        try:
+            yield
+        finally:
+            self.patience = patience
 
     def argv(self, host: str, remote: Sequence[str]) -> list[str]:
         options = {
@@ -86,6 +102,21 @@ class Ssh:
         self, host: str, remote: Sequence[str], stdin: str, stderr: int
     ) -> subprocess.CompletedProcess | None:
         """None: killed at the bound."""
+        while True:
+            done = self._login(host, remote, stdin, stderr)
+            if done is None or self.patience is None:
+                return done
+            why = _unreached(host, done)
+            if why is None:
+                self.patience.answered()
+                return done
+            if "timed out" in why or not self.patience.again(why):
+                return done
+
+    def _login(
+        self, host: str, remote: Sequence[str], stdin: str, stderr: int
+    ) -> subprocess.CompletedProcess | None:
+        """One try of the run."""
         if not self.known_hosts.is_file():
             raise StepFailed(f"there is no homelab SSH host CA file at {self.known_hosts}")
         try:
@@ -102,6 +133,19 @@ class Ssh:
             raise StepFailed(f"{self.command[0]} is not on the PATH") from None
         except subprocess.TimeoutExpired:
             return None
+
+
+def _unreached(host: str, done: subprocess.CompletedProcess) -> str | None:
+    """What ssh says of a login that reached no sshd on the host: no address, no connection, or one
+    that broke off before the key exchange. None for any other end, a connection lost later
+    included: it exits 255 too, and its command may have begun."""
+    said = (done.stderr or done.stdout).strip()
+    first = (
+        f"ssh: connect to host {host} ",
+        f"ssh: Could not resolve hostname {host}: ",
+        "kex_exchange_identification: ",
+    )
+    return said.splitlines()[0] if done.returncode == 255 and said.startswith(first) else None
 
 
 class SetPassword(Step):

@@ -385,6 +385,12 @@ class TestARun:
         )
         assert flight_of(world.bao, LEAF) is None and state_of(world.bao, LEAF).status == "ok"
 
+    def test_its_wait_makes_each_login_once_and_nothing_else_does(self):
+        world = World()
+        assert world.executor(world.plan(world.on("a"))).run() is Outcome.DONE
+        pings = [call for call in world.fake.calls if call[1][3:5] == ("guest", "cmd")]
+        assert pings and world.fake.polled == pings
+
     def test_a_running_vm_is_left_running(self):
         world = World(running=True)
         executor = world.executor(world.plan(world.on("a")))

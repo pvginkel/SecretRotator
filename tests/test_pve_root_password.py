@@ -7,6 +7,7 @@ controller the copy's activate names and hands it to the operator for RoboForm (
 which leave every node, the leaf and the copy on the new password; and the failures and Aborts
 before the show, whose rollback leaves every node on the password the leaf held."""
 
+import itertools
 import json
 import sys
 from pathlib import Path
@@ -338,7 +339,9 @@ class TestTheRuns:
         assert executor.abort_blocker() is None
         assert executor.abort() is Outcome.ROLLED_BACK  # pve1 still unreachable
         assert world.nodes() == dict.fromkeys(NODES, OLD) and world.password() == OLD
-        assert [(c["host"], c["remote"][-1]) for c in calls(tmp_path)] == [
+        # Each login as often as it was tried again.
+        made = itertools.groupby((c["host"], c["remote"][-1]) for c in calls(tmp_path))
+        assert [login for login, _ in made] == [
             ("pve", "true"),
             ("pve", "chpasswd"),
             ("pve1", "true"),

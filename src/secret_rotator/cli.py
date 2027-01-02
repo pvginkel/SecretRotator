@@ -10,7 +10,16 @@ from pathlib import Path
 
 from secret_rotator import annotate as ann
 from secret_rotator import audit as aud
-from secret_rotator import metrics, nightly, provenance, registry, secretsfile, terminal, ui
+from secret_rotator import (
+    metrics,
+    nightly,
+    patience,
+    provenance,
+    registry,
+    secretsfile,
+    terminal,
+    ui,
+)
 from secret_rotator.ansiblekey import AnsibleKey, replace
 from secret_rotator.backup import Backup
 from secret_rotator.cluster import SNAPSHOT, Cluster, SnapshotError
@@ -228,6 +237,7 @@ def main(
 ) -> int:
     p = parser()
     args = p.parse_args(argv)
+    patience.say = out
     if args.command == "run":
         # Before anything that can fail: a run that fails at its start-up has named its commit.
         what = "run" if args.path is None else f"run {args.path}"
@@ -296,6 +306,7 @@ def main(
             notify = notifier(bao, switches().telegram_chat_id, telegram)
             ansible_key = AnsibleKey()
             if args.command == "ui":
+                patience.say = patience.unsaid
                 code = ui.main(
                     bao,
                     kinds,
@@ -307,11 +318,13 @@ def main(
                 )
                 metrics.push_state(bao, kinds, cluster.kube, out)
                 return code
+            con = console()
+            patience.say = con.line
             code = terminal.run_leaf(
                 bao,
                 args.path,
                 kinds,
-                console(),
+                con,
                 holder=holder_name(f"run {args.path}"),
                 today=today,
                 cluster=cluster,

@@ -11,6 +11,7 @@ some minutes without a name, a status or statistics (/usr/share/perl5/PVE/API2To
 2026-12-31). Given a clock, the list lags: it has a VM's status and uptime as the nodes last
 reported them, every REPORTS seconds, while qm status on the VM's node has them as they are."""
 
+import contextlib
 import datetime
 import json
 from collections.abc import Callable
@@ -53,10 +54,22 @@ class FakePve:
     reported: dict[int, dict] = field(default_factory=dict)  # each VM's state, by its id
     reported_at: float | None = None  # by the clock
     stdins: list[str] = field(default_factory=list)  # each call's stdin, in order
+    polled: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)  # calls within once()
+    polling: bool = False
+
+    @contextlib.contextmanager
+    def once(self):
+        self.polling = True
+        try:
+            yield
+        finally:
+            self.polling = False
 
     def run(self, host, remote, stdin):
         remote = tuple(remote)
         self.calls.append((host, remote))
+        if self.polling:
+            self.polled.append((host, remote))
         self.stdins.append(stdin)
         if host in self.down | self.offline:
             return Ran(255, f"ssh: connect to host {host} port 22: No route to host\n")

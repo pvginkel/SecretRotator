@@ -65,13 +65,15 @@ class SecretIds:
     def accessor_of(self, secret_id: str) -> str | None:
         """The accessor of a live secret_id of the role; None when it has no such one."""
         body = {"secret_id": secret_id}
-        status, doc = self.bao.call("POST", f"{self.path}/secret-id/lookup", body)
+        path = f"{self.path}/secret-id/lookup"
+        status, doc = self.bao.call("POST", path, body, repeatable=True)
         return None if status in (204, 404) else doc["data"]["secret_id_accessor"]
 
     def lookup(self, accessor: str) -> dict | None:
         """The accessor's secret_id, described; None when the role has no such accessor."""
         body = {"secret_id_accessor": accessor}
-        status, doc = self.bao.call("POST", f"{self.path}/secret-id-accessor/lookup", body)
+        path = f"{self.path}/secret-id-accessor/lookup"
+        status, doc = self.bao.call("POST", path, body, repeatable=True)
         return None if status == 404 else doc["data"]
 
     def destroy(self, accessor: str) -> None:

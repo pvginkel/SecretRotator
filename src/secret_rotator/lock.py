@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from secret_rotator.contract import LOCK_LEAF
 from secret_rotator.openbao import OpenBao, OpenBaoError, Version
+from secret_rotator.patience import Patience
 
 
 def utcnow() -> datetime.datetime:
@@ -67,8 +68,8 @@ class Lock:
             raise LockHeld(holder)
         data = {"holder": self.who, "since": self.clock().isoformat(timespec="seconds")}
         try:
-            self.version = self.bao.write(
-                LOCK_LEAF, data | {"plan": plan}, cas=0 if version is None else version.number
+            self.version = self._write(
+                data | {"plan": plan}, 0 if version is None else version.number
             )
         except OpenBaoError as e:
             # A 400 is the check-and-set refused: another holder took it in between.
@@ -76,9 +77,35 @@ class Lock:
                 raise
             raise LockHeld(holder) from None
 
+    def _write(self, data: dict[str, str], cas: int) -> int:
+        """Writes the lock leaf by check-and-set; the number of the version it made. What became of
+        a write that may have landed is read from the store, as the version it would have made: one
+        that landed stands, and one that did not is made again, for as long as Patience has. The
+        check-and-set lets one of them land at most."""
+        patience = Patience()
+        unknown = False  # whether a write so far may have landed
+        while True:
+            try:
+                number = self.bao.write(LOCK_LEAF, data, cas=cas)
+            except OpenBaoError as e:
+                unknown = unknown or not (e.refused or e.unconnected)
+                if not unknown:
+                    raise
+                made = self.bao.read(LOCK_LEAF, cas + 1)
+                if made is None or made.data != data:
+                    # A refusal stands once the store shows the write that came first.
+                    if (made is not None and e.refused) or not patience.again(e):
+                        raise
+                    continue
+                number = made.number
+            patience.answered()
+            return number
+
     def release(self) -> None:
+        """Where the release's answer was lost, a lock broken before it reads as released: either
+        makes the same next version."""
         try:
-            self.bao.write(LOCK_LEAF, {}, cas=self.version)
+            self._write({}, self.version)
         except OpenBaoError as e:
             if e.status != 400:
                 raise
@@ -92,7 +119,7 @@ class Lock:
         """Clears the lock of the holder seen, a holder that died; refused when another holder
         has taken it since."""
         try:
-            self.bao.write(LOCK_LEAF, {}, cas=seen.version)
+            self._write({}, seen.version)
         except OpenBaoError as e:
             if e.status != 400:
                 raise
