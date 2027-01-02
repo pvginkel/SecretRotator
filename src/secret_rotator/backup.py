@@ -30,17 +30,31 @@ UPLOADED = "backup uploaded "
 # Starts the job, waits for its end, and prints what that run of it logged. A start while the job
 # runs joins the run under way, whose snapshot may miss what was written last: its invocation is the
 # one from before, and the job is started again.
+# systemd executes itself again when the node's nightly upgrade replaces a library it uses. That
+# ends `systemctl start` with an error while the job runs on, and for a moment systemd answers
+# nobody. So the unit is asked until its run has ended, and how that run ended is the exit code.
 START = """\
 unit=openbao-backup.service
-run() { systemctl show --property InvocationID --value "$unit"; }
-before=$(run)
-systemctl start "$unit"; code=$?
-if [ "$(run)" = "$before" ]; then systemctl start "$unit"; code=$?; fi
+ask() {
+  for _ in 1 2 3 4 5; do
+    systemctl show --property "$1" --value "$unit" 2>/dev/null && return
+    sleep 1
+  done
+}
+start() {
+  systemctl start "$unit"; code=$?
+  while [ "$(ask ActiveState)" = activating ]; do sleep 1; done
+}
+before=$(ask InvocationID)
+start
+if [ "$(ask InvocationID)" = "$before" ]; then start; fi
+run=$(ask InvocationID)
+if [ "$run" != "$before" ] && [ "$(ask Result)" = success ]; then code=0; fi
 journalctl --sync
-journalctl --no-pager --output cat "_SYSTEMD_INVOCATION_ID=$(run)"
+journalctl --no-pager --output cat "_SYSTEMD_INVOCATION_ID=$run"
 exit "$code"
 """
-SSH_BOUND = 90  # seconds: a call to a host; the job took 18 s at most
+SSH_BOUND = 90  # seconds: a call to a host; the job took 32 s at most
 
 ADDR = "https://backup-server.home"
 SCOPE = "srviac-secrets"  # Ansible terraform/prd/openbao.tf

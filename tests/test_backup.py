@@ -200,21 +200,42 @@ class TestTheSnapshot:
 
 class TestTheJob:
     """START under the node's shell, with a systemctl and a journalctl that play a oneshot unit on
-    files: its invocation changes with each start, but for one that joins a run under way."""
+    files: its invocation changes with each start, but for one that joins a run under way. `lost`:
+    systemd executes itself again while the start waits, as on srvvault1 on 2027-01-02: systemctl
+    exits 1, systemd answers nobody at first, and the run goes on to its end."""
 
     SYSTEMCTL = """\
 #!/bin/sh
 cd "$UNIT" && echo "$1" >> calls
 case "$1" in
-  show) cat invocation ;;
+  show)
+    if [ -e deaf ]; then
+      rm deaf; echo "Failed to get properties: Transport endpoint is not connected" >&2; exit 1
+    fi
+    case "$3" in
+      InvocationID) cat invocation ;;
+      Result) cat result ;;
+      ActiveState)
+        [ -e lost ] || { echo inactive; exit; }
+        echo activating
+        echo . >> lost
+        if [ "$(wc -l < lost)" -ge 3 ]; then
+          rm lost; cat job > "log-$(cat invocation)"; cat ends > result
+        fi ;;
+    esac ;;
   start)
+    [ -e refused ] && { echo "Failed to start $2: Access denied" >&2; exit 4; }
     if [ -e running ]; then
       rm running
     else
       n=$(($(cat count) + 1)); echo "$n" > count; echo "id-$n" > invocation
-      cat job > "log-id-$n"
+      if [ -e lost ]; then
+        touch deaf "log-id-$n"; echo success > result
+        echo "Failed to wait for response: Connection reset by peer" >&2; exit 1
+      fi
+      cat job > "log-id-$n"; cat ends > result
     fi
-    exit "$(cat code)" ;;
+    [ "$(cat ends)" = success ] ;;
 esac
 """
     JOURNALCTL = """\
@@ -223,32 +244,67 @@ cd "$UNIT" && for last; do :; done
 case "$last" in _SYSTEMD_INVOCATION_ID=*) cat "log-${last#*=}" ;; esac
 """
 
-    def started(self, tmp_path, *, running=False, job=LEADER.output, code=0):
+    def started(self, tmp_path, *marks, job=LEADER.output, ends="success"):
+        """Its exit code, what it printed, both streams as one, and how often it started the unit.
+        marks: the states above that hold when it begins."""
         unit, commands = tmp_path / "unit", tmp_path / "bin"
         unit.mkdir()
         commands.mkdir()
-        for name, text in (("systemctl", self.SYSTEMCTL), ("journalctl", self.JOURNALCTL)):
+        for name, text in (
+            ("systemctl", self.SYSTEMCTL),
+            ("journalctl", self.JOURNALCTL),
+            ("sleep", "#!/bin/sh\n"),
+        ):
             (commands / name).write_text(text)
             (commands / name).chmod(0o755)
-        files = {"invocation": "id-7\n", "count": "7", "code": str(code), "job": job}
-        for name, text in (files | {"log-id-7": "openbao-backup: backup uploaded (old)\n"}).items():
+        files = {
+            "invocation": "id-7\n",
+            "count": "7",
+            "result": "success\n",
+            "ends": f"{ends}\n",
+            "job": job,
+            "log-id-7": "openbao-backup: backup uploaded (old)\n",
+        }
+        for name, text in files.items():
             (unit / name).write_text(text)
-        if running:
-            (unit / "running").touch()
+        for mark in marks:
+            (unit / mark).touch()
         env = {"PATH": f"{commands}:{os.environ['PATH']}", "UNIT": str(unit)}
-        ran = subprocess.run(["sh", "-c", START], env=env, capture_output=True, text=True)
-        assert ran.stderr == ""
+        ran = subprocess.run(
+            ["sh", "-c", START],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=30,
+        )
         return ran.returncode, ran.stdout, (unit / "calls").read_text().split().count("start")
 
     def test_it_prints_what_its_own_run_logged(self, tmp_path):
         assert self.started(tmp_path) == (0, LEADER.output, 1)
 
     def test_a_run_it_joined_may_miss_the_last_write_so_it_starts_another(self, tmp_path):
-        assert self.started(tmp_path, running=True) == (0, LEADER.output, 2)
+        assert self.started(tmp_path, "running") == (0, LEADER.output, 2)
 
-    def test_it_exits_as_the_job_did(self, tmp_path):
+    def test_it_fails_as_the_job_did(self, tmp_path):
         job = "openbao-backup: GET sys/leader failed: no HTTP response (curl exit 7)\n"
-        assert self.started(tmp_path, job=job, code=1) == (1, job, 1)
+        assert self.started(tmp_path, job=job, ends="exit-code") == (1, job, 1)
+
+    LOST = "Failed to wait for response: Connection reset by peer\n"
+
+    def test_a_wait_that_systemd_dropped_goes_on_to_the_end_of_the_run(self, tmp_path):
+        assert self.started(tmp_path, "lost") == (0, self.LOST + LEADER.output, 1)
+
+    def test_a_run_that_fails_after_its_wait_was_dropped_has_failed(self, tmp_path):
+        job = "openbao-backup: POST https://backup-server.home/upload failed: HTTP 500\n"
+        assert self.started(tmp_path, "lost", job=job, ends="exit-code") == (1, self.LOST + job, 1)
+
+    def test_systemd_is_asked_again_while_it_does_not_answer(self, tmp_path):
+        assert self.started(tmp_path, "deaf") == (0, LEADER.output, 1)
+
+    def test_an_earlier_run_s_success_is_not_that_of_a_start_that_was_refused(self, tmp_path):
+        code, _, starts = self.started(tmp_path, "refused")
+        assert (code, starts) == (4, 2)
 
 
 class TestTheSecretsFile:

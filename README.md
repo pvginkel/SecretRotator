@@ -101,7 +101,8 @@ became of the other:
 
 - **The snapshot.** It starts `openbao-backup.service` (Ansible's `openbao` role) on the hosts of the
   inventory's group `openbao`, one after the other, until one has uploaded, which its log says: a
-  follower exits 0 and uploads nothing.
+  follower exits 0 and uploads nothing. It waits for the end of each node's run, also when an
+  upgrade of the node makes systemd execute itself again and so drop that wait.
 - **The rendered `secrets.yaml`.** It reads `/etc/iac/secrets.yaml` on srviac over SSH, puts the
   value OpenBao holds in the place of each reference (`secretsfile`) and uploads the file to
   backup-server's scope `srviac-secrets`, always as `secrets.yaml` and valid for 52 hours.
